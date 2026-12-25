@@ -39,6 +39,23 @@ jobs:
         run: |
           ./scripts/test-windows-desktop.ps1 -Exe ./target/release/syncdir.exe `
             -EvidenceDir ./evidence/desktop -PreviousExe "$env:RUNNER_TEMP/rollback/syncdir.exe"
+      - name: Report desktop coverage
+        if: always()
+        run: |
+          $path = './evidence/desktop/desktop-results.json'
+          if (!(Test-Path $path)) { throw 'Desktop results missing. Check the preceding steps.' }
+          $report = Get-Content -Raw $path | ConvertFrom-Json
+          @(
+            "## Windows desktop tests — $($report.Outcome)"
+            "Windows $($report.Windows), PowerShell $($report.PowerShell)"
+            ''
+            '| Check | Result |'
+            '|---|---|'
+            foreach ($check in $report.Checks) { "| $($check.Test) | $($check.Result) |" }
+            ''
+            $report.Limits
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($report.Outcome -ne 'Passed') { throw "Desktop coverage incomplete ($($report.Outcome))" }
       - name: Collect test evidence
         if: always()
         uses: actions/upload-artifact@v4

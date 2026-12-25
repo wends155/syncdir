@@ -14,15 +14,27 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 public static class SyncdirDesktop {
     private delegate bool EnumProc(IntPtr hwnd, IntPtr data);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfo {
+        public uint Size;
+        public int Width, Height;
+        public ushort Planes, BitCount;
+        public uint Compression, SizeImage;
+        public int XPelsPerMeter, YPelsPerMeter;
+        public uint ColorsUsed, ColorsImportant;
+    }
 
     public sealed class Window {
         public IntPtr Handle { get; set; }
@@ -45,6 +57,13 @@ public static class SyncdirDesktop {
     [DllImport("user32.dll")] private static extern int GetMenuItemCount(IntPtr menu);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int max, uint flags);
     [DllImport("user32.dll")] private static extern uint GetMenuItemID(IntPtr menu, int pos);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
 
     private static string ClassOf(IntPtr hwnd) {
         var name = new StringBuilder(256);
@@ -73,13 +92,69 @@ public static class SyncdirDesktop {
             if (ClassOf(control) == "Static") {
                 var text = new StringBuilder(4096);
                 const uint WM_GETTEXT = 0x000D, SMTO_ABORTIFHUNG = 0x0002;
-                if (SendTextMessage(control, WM_GETTEXT, (UIntPtr)text.Capacity, text, SMTO_ABORTIFHUNG, 500, out _) != IntPtr.Zero && text.Length != 0) {
+                if (SendTextMessage(control, WM_GETTEXT, (UIntPtr)(uint)text.Capacity, text, SMTO_ABORTIFHUNG, 500, out _) != IntPtr.Zero && text.Length != 0) {
                     messages.Add(text.ToString());
                 }
             }
             return true;
         }, IntPtr.Zero);
         return string.Join("\n", messages);
+    }
+
+    public static byte[] CaptureDialog(Window window) {
+        // PrintWindow is synchronous. Its worker owns the DC and bitmap even if
+        // the caller has moved on after a target process stops responding.
+        var task = Task.Run(() => RenderDialog(window));
+        return task.Wait(3000) ? task.Result : null;
+    }
+
+    private static byte[] RenderDialog(Window window) {
+        GetWindowThreadProcessId(window.Handle, out uint processId);
+        if (processId != window.ProcessId || ClassOf(window.Handle) != "#32770"
+            || !GetWindowRect(window.Handle, out Rect rect)) return null;
+        int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0 || width > 1920 || height > 1080) return null;
+        var info = new BitmapInfo {
+            Size = 40, Width = width, Height = height, Planes = 1, BitCount = 32,
+            SizeImage = (uint)(4 * width * height)
+        };
+        IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return null;
+        IntPtr bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+        try {
+            bitmap = CreateDIBSection(dc, ref info, 0, out IntPtr bits, IntPtr.Zero, 0);
+            if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) return null;
+            previous = SelectObject(dc, bitmap);
+            if (previous == IntPtr.Zero || previous == (IntPtr)(-1)) return null;
+            if (!PrintWindow(window.Handle, dc, 2) && !PrintWindow(window.Handle, dc, 0)) return null;
+            GdiFlush();
+
+            var image = new byte[54 + info.SizeImage];
+            Marshal.Copy(bits, image, 54, (int)info.SizeImage);
+            bool varied = false;
+            for (int i = 58; i < image.Length && !varied; i += 4) {
+                varied = image[i] != image[54] || image[i + 1] != image[55] || image[i + 2] != image[56];
+            }
+            if (!varied) return null;
+            using (var header = new BinaryWriter(new MemoryStream(image))) {
+                header.Write((ushort)0x4d42); // BM
+                header.Write(image.Length);
+                header.Write(0);
+                header.Write(54);
+                header.Write(info.Size);
+                header.Write(width);
+                header.Write(height);
+                header.Write(info.Planes);
+                header.Write(info.BitCount);
+                header.Write(info.Compression);
+                header.Write(info.SizeImage);
+            }
+            return image;
+        } finally {
+            if (previous != IntPtr.Zero && previous != (IntPtr)(-1)) SelectObject(dc, previous);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
     }
 
     public static bool SendDialogOk(Window window) {
@@ -229,6 +304,7 @@ $summary = [ordered] @{
     SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     Invocation = 'Direct Win32 subprocess. Sign-in uses the real --autostart launch mode.'
     ReleaseSHA256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+    TaskbarPresent = $false
     Limits = @(
         'The Windows desktop host does not exercise Explorer launch, sign-out or sign-in.',
         'No registry registration is changed. Tray commands target the tested process window.',
@@ -278,7 +354,10 @@ function Get-TestApps {
     foreach ($candidate in [Diagnostics.Process]::GetProcessesByName('syncdir')) {
         $keep = $false
         try {
-            if (-not $candidate.HasExited -and $candidate.MainModule.FileName -ieq $stagedExe) {
+            $module = if (-not $candidate.HasExited) { $candidate.MainModule }
+            if ($module -and $module.FileName -ieq $stagedExe) {
+                # Retain a process handle so the exit code survives its shutdown.
+                $null = $candidate.Handle
                 $keep = $true
                 $candidate
             }
@@ -313,26 +392,25 @@ function Get-TestLog([string] $AppData = $profile) {
     } else { '' }
 }
 
+function Export-TestLog([string] $AppData, [string] $Name) {
+    $markers = 'Trigger: |Tray menu ready|Created a configuration file at:|' +
+        'Could not read or parse the configuration file at:|Configuration reload failed|' +
+        'Configuration validated successfully|Restarting syncdir daemon|daemon shut down cleanly'
+    $lines = @(foreach ($line in ((Get-TestLog $AppData) -split '\r?\n')) {
+        if ($line -match $markers) {
+            $line.Replace($fixture, '<temporary-profile>') -replace '\s+error=.*$', ''
+        }
+    })
+    if ($lines.Count -gt 0) {
+        [IO.File]::WriteAllLines((Join-Path $evidencePath "$Name.log"), [string[]] $lines)
+    }
+}
+
 function Save-Dialog([SyncdirDesktop+Window] $Window, [string] $Name) {
     try {
-        Add-Type -AssemblyName System.Drawing.Common
-        $bounds = [SyncdirDesktop+Rect]::new()
-        if (-not [SyncdirDesktop]::GetWindowRect($Window.Handle, [ref] $bounds)) {
-            throw 'Unable to read the dialog rectangle.'
-        }
-        $width = $bounds.Right - $bounds.Left
-        $height = $bounds.Bottom - $bounds.Top
-        if ($width -le 0 -or $height -le 0 -or $width -gt 1920 -or $height -gt 1080) {
-            throw 'The dialog rectangle is outside screenshot bounds.'
-        }
-        $bitmap = [Drawing.Bitmap]::new($width, $height)
-        try {
-            $graphics = [Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
-            } finally { $graphics.Dispose() }
-            $bitmap.Save((Join-Path $evidencePath "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
-        } finally { $bitmap.Dispose() }
+        $image = [SyncdirDesktop]::CaptureDialog($Window)
+        if ($null -eq $image) { throw 'PrintWindow did not return a usable capture for this dialog.' }
+        [IO.File]::WriteAllBytes((Join-Path $evidencePath "$Name.bmp"), $image)
     } catch {
         Add-Record "$Name screenshot" 'Unavailable' $_.Exception.Message
     }
@@ -410,6 +488,10 @@ source_dir = "$srcToml"
 dest_dir = "$destToml"
 debounce_seconds = 1
 retry_interval_seconds = 2
+propagate_deletions = false
+block_sync_threshold_bytes = 10485760
+block_size_bytes = 1048576
+verify_writes = true
 "@)
 }
 
@@ -609,6 +691,12 @@ try {
             } catch [InvalidOperationException] {
                 # A replacement or teardown may race this cleanup.
             } finally { $child.Dispose() }
+        }
+        try {
+            Export-TestLog $profile 'desktop-events'
+            Export-TestLog $loginProfile 'unattended-events'
+        } catch {
+            Add-Record 'Test log evidence' 'Unavailable' $_.Exception.Message
         }
         Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
     }
