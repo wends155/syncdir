@@ -681,19 +681,16 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
         res: Result<(), SyncError>,
         elwt: &winit::event_loop::EventLoopWindowTarget<UserEvent>,
     ) {
-        match res {
-            Ok(()) => {
+        complete_config_reload(
+            res,
+            || {
                 tracing::info!("Configuration validated successfully. Restarting daemon...");
                 MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
                 self.exit_reason.set(TrayExitReason::Restart);
                 elwt.exit();
-            }
-            Err(e) => {
-                let err_msg = format!("Configuration reload error:\n\n{e}");
-                tracing::error!(error = %e, "Configuration reload failed");
-                show_error_dialog("Config Reload Error", &err_msg);
-            }
-        }
+            },
+            |message| show_error_dialog("Config Reload Error", message),
+        );
     }
 
     /// Update per-destination connectivity and repaint tray icon and menu item text.
@@ -780,6 +777,22 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
     /// Read-only access to inner TrayState for inspection.
     pub fn state(&self) -> &TrayState {
         &self.state
+    }
+}
+
+fn complete_config_reload(
+    result: Result<(), SyncError>,
+    request_restart: impl FnOnce(),
+    show_error: impl FnOnce(&str),
+) {
+    match result {
+        Ok(()) => request_restart(),
+        Err(error) => {
+            tracing::error!(%error, "Configuration reload failed");
+            show_error(
+                "The configuration could not be reloaded. Syncdir is still running. Use View Logs for details. Correct the file with Open Config, then try Reload Config again.",
+            );
+        }
     }
 }
 
@@ -873,6 +886,33 @@ impl TrayEventLoop {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn invalid_reload_reports_once_without_requesting_restart() {
+        use crate::daemon::{DaemonHandle, DaemonTrayHandler};
+        use crate::startup::MockStartupRegistry;
+        use std::sync::mpsc::channel;
+
+        let profile = tempfile::tempdir().unwrap();
+        let config_path = profile.path().join("config.toml");
+        std::fs::write(&config_path, "source_dir = [sensitive-value").unwrap();
+        let (tx, _rx) = channel();
+        let handler = DaemonTrayHandler::new(
+            config_path,
+            profile.path().join("logs"),
+            DaemonHandle::new(tx),
+            MockStartupRegistry::new(false),
+        );
+        let mut dialogs = Vec::new();
+        complete_config_reload(
+            handler.on_reload_config(),
+            || panic!("invalid config requested a replacement"),
+            |message| dialogs.push(message.to_owned()),
+        );
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].contains("Syncdir is still running"));
+        assert!(!dialogs[0].contains("sensitive-value"));
+    }
 
     #[test]
     fn test_tray_state_initialization() {

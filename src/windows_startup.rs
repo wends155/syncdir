@@ -7,9 +7,17 @@ pub(super) enum OutputStream {
     Stderr,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConsoleAttachment {
+    Attached,
+    AlreadyAttached,
+    Unavailable,
+}
+
 pub(super) fn preserve_cli_streams<H: Copy + PartialEq>(
     mut get: impl FnMut(OutputStream) -> Option<H>,
-    attach: impl FnOnce(),
+    attach: impl FnOnce() -> ConsoleAttachment,
+    open_output: impl FnOnce() -> Option<H>,
     mut set: impl FnMut(OutputStream, H),
 ) {
     let streams = [OutputStream::Stdout, OutputStream::Stderr];
@@ -18,7 +26,21 @@ pub(super) fn preserve_cli_streams<H: Copy + PartialEq>(
         return;
     }
 
-    attach();
+    if attach() != ConsoleAttachment::Unavailable {
+        // STARTF_USESTDHANDLES can leave a missing slot after attachment.
+        let missing = streams.map(|stream| get(stream).is_none());
+        if missing.contains(&true)
+            && let Some(handle) = open_output()
+        {
+            for (stream, _) in streams
+                .into_iter()
+                .zip(missing)
+                .filter(|&(_, missing)| missing)
+            {
+                set(stream, handle);
+            }
+        }
+    }
     for (stream, original) in streams.into_iter().zip(previous) {
         if let Some(handle) = original
             && get(stream) != original
@@ -30,7 +52,7 @@ pub(super) fn preserve_cli_streams<H: Copy + PartialEq>(
 
 #[cfg(windows)]
 mod native {
-    use super::{OutputStream, preserve_cli_streams};
+    use super::{ConsoleAttachment, OutputStream, preserve_cli_streams};
     use crate::NoticeKind;
     use std::ffi::{OsStr, c_void};
     use std::fs::{File, OpenOptions};
@@ -96,23 +118,24 @@ mod native {
             standard_handle,
             || {
                 // SAFETY: ATTACH_PARENT_PROCESS is the documented parent sentinel.
-                let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
-                let already_attached = !attached
-                    && io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
-                if attached || already_attached {
-                    // STARTF_USESTDHANDLES can leave a missing slot after attachment.
-                    let missing = [OutputStream::Stdout, OutputStream::Stderr]
-                        .map(|stream| (stream, standard_handle(stream).is_none()));
-                    if missing.iter().any(|&(_, missing)| missing)
-                        && let Ok(output) = OpenOptions::new().write(true).open("CONOUT$")
-                    {
-                        for (stream, _) in missing.into_iter().filter(|&(_, missing)| missing) {
-                            set_standard_handle(stream, output.as_raw_handle());
-                        }
-                        // The CLI keeps this handle alive until it flushes both streams.
-                        console = Some(output);
-                    }
+                if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+                    ConsoleAttachment::Attached
+                } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+                    ConsoleAttachment::AlreadyAttached
+                } else {
+                    ConsoleAttachment::Unavailable
                 }
+            },
+            || {
+                // GetConsoleMode needs read access. Rust uses it to distinguish
+                // the console's Unicode output path from byte-oriented streams.
+                console = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("CONOUT$")
+                    .ok();
+                // The CLI keeps this handle alive until it flushes both streams.
+                console.as_ref().map(AsRawHandle::as_raw_handle)
             },
             set_standard_handle,
         );

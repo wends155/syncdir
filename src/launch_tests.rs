@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use syncdir::startup::{MockStartupRegistry, RegistryBackend};
-use windows_startup::{OutputStream, preserve_cli_streams};
+use windows_startup::{ConsoleAttachment, OutputStream, preserve_cli_streams};
 
 #[test]
 fn cli_routing_precedes_single_instance_check() {
@@ -259,7 +259,9 @@ fn cli_console_attachment_preserves_individual_redirects() {
             || {
                 attempts.set(attempts.get() + 1);
                 *actual.borrow_mut() = [Some(30), Some(40)];
+                ConsoleAttachment::Attached
             },
+            || panic!("attachment already filled both console handles"),
             |stream, handle| actual.borrow_mut()[idx(stream)] = Some(handle),
         );
         assert_eq!(*actual.borrow(), after);
@@ -268,18 +270,45 @@ fn cli_console_attachment_preserves_individual_redirects() {
 }
 
 #[test]
-fn cli_console_attachment_failure_leaves_available_output_usable() {
-    // Either a detached parent or an already-attached child can make AttachConsole fail.
+fn cli_without_parent_console_leaves_available_output_usable() {
     for before in [[None, None], [Some(10), None], [None, Some(20)]] {
         let actual = RefCell::new(before);
         let attempts = Cell::new(0);
         let idx = |stream| usize::from(stream == OutputStream::Stderr);
         preserve_cli_streams(
             |stream| actual.borrow()[idx(stream)],
-            || attempts.set(attempts.get() + 1),
+            || {
+                attempts.set(attempts.get() + 1);
+                ConsoleAttachment::Unavailable
+            },
+            || panic!("no console is available to open"),
             |stream, handle| actual.borrow_mut()[idx(stream)] = Some(handle),
         );
         assert_eq!(*actual.borrow(), before);
         assert_eq!(attempts.get(), 1);
+    }
+}
+
+#[test]
+fn cli_already_attached_fills_only_missing_streams() {
+    for (before, recovered) in [
+        ([Some(10), None], [Some(10), Some(30)]),
+        ([None, Some(20)], [Some(30), Some(20)]),
+        ([None, None], [Some(30), Some(30)]),
+    ] {
+        let actual = RefCell::new(before);
+        let opens = Cell::new(0);
+        let idx = |stream| usize::from(stream == OutputStream::Stderr);
+        preserve_cli_streams(
+            |stream| actual.borrow()[idx(stream)],
+            || ConsoleAttachment::AlreadyAttached,
+            || {
+                opens.set(opens.get() + 1);
+                Some(30)
+            },
+            |stream, handle| actual.borrow_mut()[idx(stream)] = Some(handle),
+        );
+        assert_eq!(*actual.borrow(), recovered);
+        assert_eq!(opens.get(), 1);
     }
 }

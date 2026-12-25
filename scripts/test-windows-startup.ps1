@@ -135,6 +135,16 @@ function Test-Cli([string] $Exe, [string] $Version, [switch] $CaptureOnly) {
             } elseif ($mode -eq 'stderr') {
                 $result = Invoke-TestProcess $Exe @('--help') $profile $false $true
                 if ($result.Err) { throw 'W03: help leaked to captured stderr.' }
+                $blockedAppData = Join-Path $profile 'blocked-appdata'
+                Set-Content -LiteralPath $blockedAppData -Value 'a regular file occupies the APPDATA path'
+                try {
+                    $failure = Invoke-TestProcess $Exe @('--autostart') $blockedAppData $false $true
+                    if ($failure.Code -ne 1 -or $failure.Err -notmatch 'Could not create the syncdir application directory') {
+                        throw 'W03: Expected failure in redirected stderr.'
+                    }
+                } finally {
+                    Remove-Item -LiteralPath $blockedAppData -Force
+                }
             } else {
                 $pipeline = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
                     '& $env:SYNCDIR_TEST_EXE --help | ForEach-Object { $_ }; exit $LASTEXITCODE'
