@@ -5,7 +5,7 @@
 | Field | Value |
 |-------|-------|
 | **Project** | syncdir |
-| **Version** | 0.1.13 |
+| **Version** | 0.1.14 |
 | **Last Updated** | 2026-09-10 |
 
 ---
@@ -181,7 +181,7 @@ THEN `RETURNING id` provides the row ID directly without an extra `SELECT id` qu
 | Function / Component | Signature | Returns | Errors |
 |----------------------|-----------|---------|--------|
 | `SyncEngine::sync_file` | `(&self, path: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io`, `SyncError::Db`, `SyncError::WriteVerificationFailed` |
-| `SyncEngine::sync_file_buffered` | `(&self, path: &Path, scratch: &mut [u8]) -> Result<(), SyncError>` | `()` | `SyncError::Io`, `SyncError::Db`, `SyncError::WriteVerificationFailed` |
+| `SyncEngine::run_verification_scan` | `(&self, dest_dir: &Path, cancel: &AtomicBool) -> Result<ScanOutcome, SyncError>` | `ScanOutcome` | Cancellation, scan errors or unsupported engine |
 | `SyncEngine::sync_file_to_dest_buffered` | `(&self, path: &Path, dest_dir: &Path, scratch: &mut [u8]) -> Result<(), SyncError>` | `()` | `SyncError::Io`, `SyncError::Db`, `SyncError::WriteVerificationFailed` |
 | `SyncEngine::delete_file` | `(&self, path: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io` |
 | `SyncEngine::delete_file_from_dest` | `(&self, path: &Path, dest_dir: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io` |
@@ -245,10 +245,12 @@ AND the target destination or source is detected as offline
 WHEN `calculate_worker_poll_timeout` determines the receiver timeout
 THEN a minimum sleep of 1 second is enforced to prevent 100% CPU busy-spinning
 
-[PERFORMANCE] LocalSyncEngine signature cache hit fast-path
-GIVEN a file synchronization task where the local SQLite record matches source file size and modification time
-WHEN `sync_file_to_dest_core` executes
-THEN `Ok(None)` is returned immediately without querying remote SMB file metadata or performing redundant reparse traversals
+[PERFORMANCE] Ordinary scan skips a tracked regular file
+GIVEN the source size and millisecond timestamp match its record
+AND the destination has the recorded size and a timestamp within two seconds
+WHEN the engine checks destination metadata
+THEN it can skip reading the file contents
+AND a missing or visibly changed destination requires repair
 
 [CONCURRENCY] RAII DirtyRangeLease zero-lock streaming
 GIVEN a multi-gigabyte delta sync operation
@@ -581,12 +583,7 @@ User interface tray-icon utilizing `tray-icon` and `winit` with `TrayController`
 Integrates `StartupRegistry` under HKCU for automatic daemon launch on user login.
 
 ### 6. Automated Testing Frameworks
-273 automated test cases verifying engine behavior:
-- Unit test suite across all modules (223 unit tests in `src/lib.rs`, 3 tests in `src/main.rs`).
-- Integration test suite (`tests/integration_tests.rs`: 12 tests).
-- Generative property test suite (`tests/property_tests.rs`: 8 proptest suites verifying `is_metadata_up_to_date_raw` and `DirtyBlockRange` chunk coalescing).
-- Snapshot regression test suite (`tests/snapshot_tests.rs`: 20 insta golden snapshots).
-- Documentation tests (`cargo test --doc`: 7 doctests).
+See [Windows CI](https://github.com/wends155/syncdir/actions/workflows/windows.yml) for current results. Unit tests live beside the implementation. The tests directory contains integration, property and snapshot suites. Cargo also runs examples in library documentation.
 
 ### 7. Development & Release Automation Scripts (`scripts/`)
 - `scripts/check-quality.ps1`: Code quality pipeline executing formatting, linter, tests, and static analysis.

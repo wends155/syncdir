@@ -31,7 +31,7 @@ The compiled binary will be located at `target/release/syncdir.exe` (or in `dist
 
 ## Usage / Quick Start
 
-When started with no arguments, the `syncdir` daemon automatically loads or creates a configuration file at `%APPDATA%\syncdir\config.toml`, initializes the local signature cache database, and starts the system tray loop in the Windows notification area.
+On first launch, syncdir creates `%APPDATA%\syncdir\config.toml` and exits. Edit the paths, save the file and start syncdir again. Look for its icon in the notification area.
 
 ### Configuration
 
@@ -100,7 +100,7 @@ When configuring Windows paths in `config.toml`, choose one of the three support
 - **Multiple Destinations**: Broadcasts filesystem change events from a single source folder to multiple independent target directories, running concurrent isolated sync processes.
 - **Block-level Delta Synchronization**: Only transfers modified 1MB blocks of files $\ge$ 10MB using contiguous dirty block coalescing.
 - **Small File Fast-Path**: Files < 10MB bypass block hashing and synchronize via efficient whole-file copy.
-- **Write Verification**: Reads back and hashes blocks immediately after writing to guarantee block integrity.
+- **Write verification** checks newly written data according to the configured mode. Only a content verification scan compares previously skipped files.
 - **Timestamp Alignment**: Automatically syncs destination file timestamps to match the source file, allowing fast-path comparison.
 - **Real-Time Fs Watcher**: Uses Windows directory notification hooks (`notify` crate) with a configurable debounce filter.
 - **Automatic Deletion Archiving**: Moves deleted target files to a timestamped folder (`.syncdir_archive`) on the destination share instead of deleting them permanently.
@@ -122,7 +122,7 @@ For integration details, refer to the library crate modules:
 
 ## Architecture
 
-Refer to [architecture.md](file:///c:/Users/WSALIGAN/code/syncdir/architecture.md) for detailed descriptions of the design patterns, databases, concurrency loops, and toolchains.
+Refer to [architecture.md](architecture.md) for detailed descriptions of the design patterns, databases, concurrency loops, and toolchains.
 
 ## License
 
