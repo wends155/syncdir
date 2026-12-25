@@ -31,3 +31,10 @@ jobs:
       - name: Run Clippy
         if: always() && !cancelled()
         run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Build debug and release executables
+        run: |
+          cargo +stable build --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --release
+      - name: Check Windows startup and CLI
+        run: ./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe -DebugExe ./target/debug/syncdir.exe

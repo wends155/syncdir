@@ -44,7 +44,8 @@ function Assert-PeSubsystem([string] $Path, [uint16] $Expected) {
 }
 
 function New-TestProfile {
-    [IO.Directory]::CreateTempSubdirectory('syncdir-startup-').FullName
+    $name = "syncdir-startup-$([guid]::NewGuid())"
+    [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) $name)).FullName
 }
 
 function Invoke-TestProcess(
@@ -96,7 +97,7 @@ function Assert-EmptyProfile([string] $Profile, [string] $Test) {
     }
 }
 
-function Test-Cli([string] $Exe, [string] $Version, [switch] $Package) {
+function Test-Cli([string] $Exe, [string] $Version, [switch] $CaptureOnly) {
     $expectedHelp = $null
     foreach ($arg in @('--help', '-h', '--version', '-v')) {
         $profile = New-TestProfile
@@ -123,7 +124,7 @@ function Test-Cli([string] $Exe, [string] $Version, [switch] $Package) {
         }
     }
 
-    if ($Package) { return }
+    if ($CaptureOnly) { return }
 
     foreach ($mode in @('stdout', 'stderr', 'pipeline')) {
         $profile = New-TestProfile
@@ -135,7 +136,8 @@ function Test-Cli([string] $Exe, [string] $Version, [switch] $Package) {
                 $result = Invoke-TestProcess $Exe @('--help') $profile $false $true
                 if ($result.Err) { throw 'W03: help leaked to captured stderr.' }
             } else {
-                $pipeline = '& $env:SYNCDIR_TEST_EXE --help | ForEach-Object { $_ }; exit $LASTEXITCODE'
+                $pipeline = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; ' +
+                    '& $env:SYNCDIR_TEST_EXE --help | ForEach-Object { $_ }; exit $LASTEXITCODE'
                 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pipeline))
                 $shell = Join-Path $PSHOME 'pwsh.exe'
                 $result = Invoke-TestProcess $shell @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) `
@@ -150,6 +152,27 @@ function Test-Cli([string] $Exe, [string] $Version, [switch] $Package) {
         } finally {
             Remove-Item -LiteralPath $profile -Recurse -Force
         }
+    }
+}
+
+function Test-InstanceRouting([string] $Exe, [string] $Version) {
+    $created = $false
+    $existing = [Threading.Mutex]::new($false, 'Local\syncdir_single_instance', [ref] $created)
+    try {
+        if (-not $created) { throw 'W04: Run startup checks in a session without a running syncdir.' }
+        Test-Cli $Exe $Version -CaptureOnly
+        $profile = New-TestProfile
+        try {
+            $result = Invoke-TestProcess $Exe @() $profile
+            if ($result.Code -ne 0 -or $result.Out -or $result.Err -notmatch 'already running') {
+                throw 'W04: Duplicate daemon launch did not exit cleanly.'
+            }
+            Assert-EmptyProfile $profile 'W04'
+        } finally {
+            Remove-Item -LiteralPath $profile -Recurse -Force
+        }
+    } finally {
+        $existing.Dispose()
     }
 }
 
@@ -201,7 +224,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Package') {
         Expand-Archive -LiteralPath $archive -DestinationPath $extracted
         $exe = Join-Path $extracted 'syncdir.exe'
         Assert-PeSubsystem $exe 2
-        Test-Cli $exe $version -Package
+        Test-Cli $exe $version -CaptureOnly
     } finally {
         Remove-Item -LiteralPath $extracted -Recurse -Force
     }
@@ -209,8 +232,13 @@ if ($PSCmdlet.ParameterSetName -eq 'Package') {
 } else {
     $exe = (Get-Item -LiteralPath $ReleaseExe).FullName
     Assert-PeSubsystem $exe 2
-    if ($DebugExe) { Assert-PeSubsystem (Get-Item -LiteralPath $DebugExe).FullName 3 }
+    if ($DebugExe) {
+        $debug = (Get-Item -LiteralPath $DebugExe).FullName
+        Assert-PeSubsystem $debug 3
+        Test-Cli $debug $version -CaptureOnly
+    }
     Test-Cli $exe $version
+    Test-InstanceRouting $exe $version
     Test-Autostart $exe
-    Write-Output 'W01, W02, W03 and W06 Windows startup checks passed.'
+    Write-Output 'W01, W02, W03, W04 and W06 Windows startup checks passed.'
 }

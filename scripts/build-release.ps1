@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     1. Runs mandatory quality gate script (scripts/check-quality.ps1).
-    2. Runs `cargo build --release`.
+    2. Runs `cargo build --locked --release` and verifies Windows startup.
     3. Stages `syncdir.exe` into `dist/`.
     4. Performs hard dumpbin check to verify no CRT DLLs (VCRUNTIME140.dll, api-ms-win-crt-*) are dynamically linked.
     5. Packages `syncdir.exe`, `LICENSE`, and `README.md` into `dist/syncdir-v{version}-x86_64-windows.zip`.
@@ -65,13 +65,16 @@ try {
 
     # Phase 2: Cargo Release Build
     Write-Output "## Phase 2: Building Release Binary"
-    Write-Output "Executing `cargo build --release`..."
-    & cargo build --release
+    Write-Output 'Executing cargo build --locked --release...'
+    & cargo build --locked --release
     if ($LASTEXITCODE -ne 0) {
         throw "Cargo release build failed with exit code $LASTEXITCODE."
     }
     Write-Output "> ✅ Cargo release build complete."
     Write-Output ""
+
+    $TargetExe = Join-Path $RepoRoot "target\release\syncdir.exe"
+    & (Join-Path $PSScriptRoot 'test-windows-startup.ps1') -ReleaseExe $TargetExe
 
     # Phase 3: Stage Distribution Artifacts
     Write-Output "## Phase 3: Staging Distribution Artifacts"
@@ -80,11 +83,6 @@ try {
         Remove-Item -Path $DistDir -Recurse -Force
     }
     $null = New-Item -Path $DistDir -ItemType Directory -Force
-
-    $TargetExe = Join-Path $RepoRoot "target\release\syncdir.exe"
-    if (-not (Test-Path $TargetExe)) {
-        throw "Target binary not found at '$TargetExe'."
-    }
 
     $DistExe = Join-Path $DistDir "syncdir.exe"
     Copy-Item -Path $TargetExe -Destination $DistExe -Force

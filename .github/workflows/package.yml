@@ -28,6 +28,11 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: ./scripts/build-release.ps1
+      - name: Check packaged executable and checksum
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' -File)
+          if ($archives.Length -ne 1) { throw 'Expected one Windows release archive.' }
+          ./scripts/test-windows-startup.ps1 -ZipPath $archives[0].FullName
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
