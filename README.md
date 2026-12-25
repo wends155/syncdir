@@ -142,4 +142,6 @@ A verification scan performs normal reconciliation, including configured deletio
 
 ## Further reading
 
+[Troubleshooting and recovery](TROUBLESHOOTING.md) · [Build, test and release](CONTRIBUTING.md)
+
 [Architecture](architecture.md) · [Behavioral specification](spec.md) · [Release history](CHANGELOG.md) · [MIT license](LICENSE)
