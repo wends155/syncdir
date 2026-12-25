@@ -49,6 +49,7 @@ public static class SyncdirDesktop {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
+    [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessage(IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam);
@@ -157,12 +158,24 @@ public static class SyncdirDesktop {
         }
     }
 
-    public static bool SendDialogOk(Window window) {
+    private static bool IsSameDialog(Window window) {
         GetWindowThreadProcessId(window.Handle, out uint processId);
         var title = new StringBuilder(256);
         GetWindowText(window.Handle, title, title.Capacity);
         return processId == window.ProcessId && ClassOf(window.Handle) == "#32770"
-            && title.ToString() == window.Title && PostMessage(window.Handle, 0x0111, (UIntPtr)1, IntPtr.Zero);
+            && title.ToString() == window.Title;
+    }
+
+    public static bool SendDialogOk(Window window) {
+        if (!IsSameDialog(window)) return false;
+        IntPtr button = GetDlgItem(window.Handle, 1); // IDOK
+        if (button == IntPtr.Zero || ClassOf(button) != "Button") return false;
+        GetWindowThreadProcessId(button, out uint processId);
+        return processId == window.ProcessId && PostMessage(button, 0x00F5, UIntPtr.Zero, IntPtr.Zero); // BM_CLICK
+    }
+
+    public static bool CloseDialog(Window window) {
+        return IsSameDialog(window) && PostMessage(window.Handle, 0x0010, UIntPtr.Zero, IntPtr.Zero); // WM_CLOSE
     }
 
     public static bool SendMenuCommand(Window window, uint command) {
@@ -452,13 +465,25 @@ function Test-Dialog([Diagnostics.Process] $Process, [string] $Title, [string] $
     if ($body.Contains('private-fixture-value')) { throw "$Name dialog disclosed raw configuration." }
     [IO.File]::WriteAllText((Join-Path $evidencePath "$Name.txt"), $body.Replace($fixture, '<temporary-profile>'))
     Save-Dialog $window $Name
-    if (-not [SyncdirDesktop]::SendDialogOk($window)) { throw "Could not dismiss the $Name dialog." }
-    # PostMessage returns before the message loop has destroyed the dialog.
-    $null = Wait-For "$Name dialog dismissal" {
+    $dialogClosed = {
         -not ([SyncdirDesktop]::Windows() | Where-Object {
             $_.ProcessId -eq $Process.Id -and $_.Handle -eq $window.Handle
         })
-    } 5
+    }
+    $dismissed = $false
+    if ([SyncdirDesktop]::SendDialogOk($window)) {
+        try {
+            $dismissed = Wait-For "$Name button click" $dialogClosed 1
+        } catch {
+            # BM_CLICK can be ignored on a desktop without an active dialog.
+        }
+    }
+    if (-not $dismissed -and -not (& $dialogClosed)) {
+        if (-not [SyncdirDesktop]::CloseDialog($window) -and -not (& $dialogClosed)) {
+            throw "Could not close the $Name dialog."
+        }
+        $null = Wait-For "$Name dialog dismissal" $dialogClosed 5
+    }
     Add-Record $Name 'Passed' "Native dialog verified and dismissed for process $($Process.Id)."
 }
 
