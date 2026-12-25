@@ -566,6 +566,14 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
             exit_id: exit.id().clone(),
         };
 
+        // Menu IDs are assigned at runtime. Correlate commands with each new tray instance.
+        tracing::debug!(
+            pid = std::process::id(),
+            reload_id = %menu_ids.reload_config_id.0,
+            exit_id = %menu_ids.exit_id.0,
+            "Tray menu ready"
+        );
+
         let initial_dest_online = destinations.iter().map(|d| d.is_online).collect::<Vec<_>>();
         let state = TrayState::new(initial_dest_online);
         let is_reloading = Arc::new(std::sync::atomic::AtomicBool::new(false));
