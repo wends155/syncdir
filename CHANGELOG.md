@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Check destination length and modification time before skipping a tracked file.
 - Use the archive name for retention and capacity ordering. Preserve entries whose archive time cannot be established.
 
 ## [v0.1.14] - 2026-09-08

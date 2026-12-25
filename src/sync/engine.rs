@@ -412,26 +412,6 @@ impl<S: HashStore> LocalSyncEngine<S> {
         self.sync_file_to_dest_buffered(rel_path, dest_dir, &mut scratch)
     }
 
-    fn is_metadata_up_to_date(
-        dest_meta: Option<&std::fs::Metadata>,
-        src_size: i64,
-        src_mod: i64,
-        rec: Option<&FileRecord>,
-    ) -> bool {
-        if let Some(dest_meta) = dest_meta {
-            let dest = FileMetadataSnapshot {
-                size: dest_meta.len() as i64,
-                modified_epoch_millis: safe_modified_millis(dest_meta).unwrap_or(0),
-            };
-            let src = FileMetadataSnapshot {
-                size: src_size,
-                modified_epoch_millis: src_mod,
-            };
-            return is_metadata_up_to_date_raw(&dest, &src, rec);
-        }
-        false
-    }
-
     pub(crate) fn sync_file_core(
         &self,
         task: &FileSyncTask<'_>,
@@ -501,22 +481,27 @@ impl<S: HashStore> LocalSyncEngine<S> {
         let src_size = sym_meta.len() as i64;
         let src_mod = safe_modified_millis(&sym_meta)?;
 
-        if dest_meta.is_some()
-            && let Some(record) = file_record
-            && record.is_tracked()
-            && record.file_size == src_size
-            && record.last_modified == src_mod
+        let destination = dest_meta
+            .as_ref()
+            .filter(|meta| meta.is_file())
+            .map(FileMetadataSnapshot::from_metadata)
+            .transpose()?;
+        // Only the snapshot corresponding to the actual destination may supply block hashes.
+        let trusted = file_record.filter(|record| {
+            record.is_tracked()
+                && destination.as_ref().is_some_and(|dest| {
+                    FileMetadataSnapshot::new(record.file_size, record.last_modified)
+                        .is_up_to_date(dest, Some(record))
+                })
+        });
+        if trusted
+            .is_some_and(|record| record.file_size == src_size && record.last_modified == src_mod)
         {
-            tracing::debug!(path = %rel_path.display(), "Local signature cache hit, skipping destination check");
+            tracing::debug!(path=%rel_path.display(),"Source and destination match the tracked snapshot");
             return Ok(None);
         }
 
-        if Self::is_metadata_up_to_date(dest_meta.as_ref(), src_size, src_mod, file_record) {
-            tracing::debug!(path = %rel_path.display(), "Metadata unchanged, skipping sync");
-            return Ok(None);
-        }
-
-        let cached_id = file_record.and_then(|r| r.id);
+        let cached_id = trusted.and_then(|r| r.id);
         let task = FileSyncTask {
             rel_path,
             src_path: &src_path,
@@ -771,19 +756,6 @@ mod tests {
         dest_file.set_len(4).unwrap();
         drop(dest_file);
 
-        // Advance source mtime to bypass mtime fast path
-        let src_file = OpenOptions::new()
-            .write(true)
-            .open(source.join("file.bin"))
-            .unwrap();
-        src_file
-            .set_times(
-                fs::FileTimes::new()
-                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(5)),
-            )
-            .unwrap();
-        drop(src_file);
-
         // Sync again: Even though DB has matching hashes for blocks 1 and 2,
         // dest_len < expected means blocks 1 and 2 must be written and NOT zero-filled!
         engine.sync_file(Path::new("file.bin")).unwrap();
@@ -905,13 +877,53 @@ mod tests {
 
         let mut scratch = vec![0u8; 4096];
         let res = engine.sync_file_to_dest_core(file_rel, &dst, &mut scratch, Some(&record));
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap(), None);
-        assert_eq!(
-            fs::read(&dst_file).unwrap(),
-            b"existing dest payload",
-            "Fast path should not overwrite destination when cache hits"
+        assert!(res.unwrap().is_some());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"cache hit payload");
+        assert!(
+            engine
+                .sync_file_to_dest_core(file_rel, &dst, &mut scratch, Some(&record))
+                .unwrap()
+                .is_none()
         );
+    }
+
+    #[test]
+    fn repair_visible_drift_in_direct_and_full_scans() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let config = Config::test_default(src.clone(), dst.clone());
+        let engine = LocalSyncEngine::new(
+            MockHashStore::new(),
+            TargetSyncConfig::try_from_config(&config).unwrap(),
+        );
+        let path = Path::new("sample");
+        fs::write(src.join(path), b"good").unwrap();
+        engine.sync_file(path).unwrap();
+        let target = dst.join(path);
+        for full in [false, true] {
+            for bytes in [None, Some(&b"x"[..]), Some(b"longer"), Some(b"oops")] {
+                if let Some(data) = bytes {
+                    fs::write(&target, data).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&target)
+                        .unwrap()
+                        .set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+                        .unwrap();
+                } else {
+                    fs::remove_file(&target).unwrap();
+                }
+                if full {
+                    engine.run_full_scan().unwrap();
+                } else {
+                    engine.sync_file(path).unwrap();
+                }
+                assert_eq!(fs::read(&target).unwrap(), b"good");
+            }
+        }
     }
 
     #[test]

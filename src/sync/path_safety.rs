@@ -99,13 +99,15 @@ pub fn verify_destination_not_reparse_cached(
     for (i, component) in components.into_iter().enumerate() {
         let is_leaf = i + 1 == total;
         current.push(component);
-        if verified_dirs.contains(&current) {
-            if is_leaf {
-                leaf_meta = fs::symlink_metadata(&current).ok();
-            }
+        if !is_leaf && verified_dirs.contains(&current) {
             continue;
         }
-        if let Ok(m) = fs::symlink_metadata(&current) {
+        let m = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        };
+        {
             if is_reparse_or_symlink_meta(&m) {
                 return Err(SyncError::validation(format!(
                     "Destination component '{}' is a symlink or reparse point; refusing to write",
@@ -121,8 +123,6 @@ pub fn verify_destination_not_reparse_cached(
             if is_leaf {
                 leaf_meta = Some(m);
             }
-        } else if is_leaf {
-            leaf_meta = None;
         }
     }
     Ok(leaf_meta)
@@ -156,13 +156,15 @@ pub fn verify_destination_not_reparse_cached(
     for (i, component) in components.into_iter().enumerate() {
         let is_leaf = i + 1 == total;
         current.push(component);
-        if verified_dirs.contains(&current) {
-            if is_leaf {
-                leaf_meta = fs::symlink_metadata(&current).ok();
-            }
+        if !is_leaf && verified_dirs.contains(&current) {
             continue;
         }
-        if let Ok(m) = fs::symlink_metadata(&current) {
+        let m = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        };
+        {
             if is_reparse_or_symlink_meta(&m) {
                 return Err(SyncError::validation(format!(
                     "Destination component '{}' is a symlink; refusing to write",
@@ -178,8 +180,6 @@ pub fn verify_destination_not_reparse_cached(
             if is_leaf {
                 leaf_meta = Some(m);
             }
-        } else if is_leaf {
-            leaf_meta = None;
         }
     }
     Ok(leaf_meta)
