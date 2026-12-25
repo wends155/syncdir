@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Rebuild large files on destination drift and invalidate cached hashes before in-place writes.
+- Add opt-in content verification and repair through `SYNCDIR_VERIFY_SECONDS` and `SyncEngine::run_verification_scan`.
 - Check destination length and modification time before skipping a tracked file.
 - Use the archive name for retention and capacity ordering. Preserve entries whose archive time cannot be established.
 

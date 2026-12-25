@@ -126,6 +126,7 @@ impl<S: HashStore> LocalSyncEngine<S> {
         &self,
         dest_dir: &Path,
         cancel: &AtomicBool,
+        verify: bool,
     ) -> Result<ScanOutcome, SyncError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(SyncError::Cancelled);
@@ -182,11 +183,12 @@ impl<S: HashStore> LocalSyncEngine<S> {
                 self.flush_record_batch(&mut batch)?;
                 return Err(SyncError::Cancelled);
             }
-            match self.sync_file_to_dest_core(
+            match self.sync_checked(
                 rel_path,
                 &active_dest,
                 &mut scratch,
                 cached_lookup.get(rel_path).copied(),
+                verify.then_some(cancel),
             ) {
                 Ok(Some((record, hashes))) => {
                     synced_count += 1;
@@ -197,6 +199,10 @@ impl<S: HashStore> LocalSyncEngine<S> {
                 }
                 Ok(None) => {
                     synced_count += 1;
+                }
+                Err(SyncError::Cancelled) => {
+                    self.flush_record_batch(&mut batch)?;
+                    return Err(SyncError::Cancelled);
                 }
                 Err(e) => {
                     failed_count += 1;
@@ -328,6 +334,9 @@ impl<S: HashStore> LocalSyncEngine<S> {
             );
         }
 
+        if verify && !scan_complete {
+            failed_count += 1;
+        }
         if failed_count > 0 || delete_skip_count > 0 {
             Ok(ScanOutcome::PartialFailure {
                 synced: synced_count,

@@ -1064,6 +1064,19 @@ impl Config {
     }
 }
 
+/// Opt-in verification interval, read once per worker at startup.
+pub(crate) fn verification_interval() -> Option<std::time::Duration> {
+    let value = std::env::var("SYNCDIR_VERIFY_SECONDS").ok()?;
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(seconds) => Some(std::time::Duration::from_secs(seconds)),
+        Err(_) => {
+            tracing::warn!("Invalid SYNCDIR_VERIFY_SECONDS, verification disabled");
+            None
+        }
+    }
+}
+
 /// Returns the Windows system root directory (e.g. `C:\Windows`).
 /// Reads `%SystemRoot%`, then `%windir%`, defaulting to `C:\Windows`.
 pub fn system_root() -> PathBuf {

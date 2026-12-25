@@ -8,7 +8,7 @@
 
 To minimize network bandwidth and disk IO, `syncdir` uses a signature-based block-level delta synchronization mechanism:
 - Files smaller than 10MB are fully overwritten on change.
-- Files 10MB or larger are segmented into 1MB blocks. Only blocks whose Blake3 hashes differ from the local metadata cache are written, enabling efficient sync over slower networks or SMB shares.
+- Files 10MB or larger are segmented into 1MB blocks. When the destination still matches its cached snapshot, syncdir writes only changed blocks. Otherwise it rebuilds the file from the source.
 
 ## Installation
 
@@ -131,3 +131,18 @@ This project is licensed under the MIT License.
 ### Archive retention
 
 The first component under `.syncdir_archive` records the time of deletion in epoch milliseconds and a four-digit nonce. Cleanup uses that time for nested files too. Files expire after 30 days. Above 10 GiB, cleanup can remove younger entries, oldest first. Unknown or future timestamps count toward the limit but are preserved with a warning. Review those entries manually if the archive stays over capacity.
+
+### Detecting and repairing destination drift
+
+Ordinary scans check the source against its recorded size and timestamp. They also check the target size and allow up to two seconds of target timestamp rounding for SMB. If the destination was shortened, extended or visibly changed, run **Sync Now** to repair it. Large-file updates invalidate the stored snapshot before writing. If interrupted, the next sync rebuilds the file. A partial file can remain visible until that repair finishes.
+
+Changes that preserve size and fall inside the timestamp tolerance can escape ordinary scans. To compare file contents, exit the running instance and launch from PowerShell with an interval in seconds.
+
+```powershell
+$env:SYNCDIR_VERIFY_SECONDS = "86400"
+.\syncdir.exe
+```
+
+Each target worker runs a verification scan when both sides are online, then waits the configured interval after success. Incomplete scans retry after the configured retry interval. Leave the variable unset or set it to zero before launch to disable scheduling. The default is off.
+
+A verification scan performs normal reconciliation, including configured deletion archiving, and compares bytes before trusting cached files. It repairs differences from the source. Expect reads of both copies of unchanged files and extra network traffic on SMB. Schedule accordingly. Library callers can request one pass with `SyncEngine::run_verification_scan` on a local engine and a cancellation flag.

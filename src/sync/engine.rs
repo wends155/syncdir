@@ -202,6 +202,17 @@ pub trait SyncEngine: Send + Sync {
         Ok(ScanOutcome::Success { synced: 0 })
     }
 
+    /// Compare destination bytes during a cancellable scan. Custom engines must opt in.
+    fn run_verification_scan(
+        &self,
+        _dest_dir: &Path,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScanOutcome, SyncError> {
+        Err(SyncError::validation(
+            "Content verification is unsupported by this engine",
+        ))
+    }
+
     /// Perform a full directory scan on `dest_dir` and sync all changed files.
     ///
     /// # Errors
@@ -403,7 +414,7 @@ impl<S: HashStore> LocalSyncEngine<S> {
             .resolved_dest
             .as_deref()
             .unwrap_or_else(|| self.config.dest_dir());
-        self.run_cancellable_full_scan_impl(dest, &NEVER_CANCELLED)
+        self.run_cancellable_full_scan_impl(dest, &NEVER_CANCELLED, false)
     }
 
     /// Synchronize a file or directory tree to a specific destination directory (primary or alternate).
@@ -430,6 +441,17 @@ impl<S: HashStore> LocalSyncEngine<S> {
         dest_dir: &Path,
         scratch: &mut [u8],
         file_record: Option<&FileRecord>,
+    ) -> Result<Option<(FileRecord, Vec<crate::db::BlockHash>)>, SyncError> {
+        self.sync_checked(rel_path, dest_dir, scratch, file_record, None)
+    }
+
+    pub(crate) fn sync_checked(
+        &self,
+        rel_path: &Path,
+        dest_dir: &Path,
+        scratch: &mut [u8],
+        file_record: Option<&FileRecord>,
+        verify: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Option<(FileRecord, Vec<crate::db::BlockHash>)>, SyncError> {
         if !is_safe_relative_path(rel_path) {
             return Err(SyncError::validation(format!(
@@ -487,13 +509,25 @@ impl<S: HashStore> LocalSyncEngine<S> {
             .map(FileMetadataSnapshot::from_metadata)
             .transpose()?;
         // Only the snapshot corresponding to the actual destination may supply block hashes.
-        let trusted = file_record.filter(|record| {
+        let mut trusted = file_record.filter(|record| {
             record.is_tracked()
                 && destination.as_ref().is_some_and(|dest| {
                     FileMetadataSnapshot::new(record.file_size, record.last_modified)
                         .is_up_to_date(dest, Some(record))
                 })
         });
+        if let Some(cancel) = verify
+            && trusted.is_some()
+            && !content_matches(
+                &src_path,
+                &dest_path,
+                scratch,
+                FileMetadataSnapshot::new(src_size, src_mod),
+                cancel,
+            )?
+        {
+            trusted = None;
+        }
         if trusted
             .is_some_and(|record| record.file_size == src_size && record.last_modified == src_mod)
         {
@@ -587,8 +621,52 @@ impl<S: HashStore> SyncEngine for LocalSyncEngine<S> {
         dest_dir: &Path,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ScanOutcome, SyncError> {
-        self.run_cancellable_full_scan_impl(dest_dir, cancel)
+        self.run_cancellable_full_scan_impl(dest_dir, cancel, false)
     }
+
+    fn run_verification_scan(
+        &self,
+        dest_dir: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScanOutcome, SyncError> {
+        self.run_cancellable_full_scan_impl(dest_dir, cancel, true)
+    }
+}
+
+fn content_matches(
+    source: &Path,
+    target: &Path,
+    buffer: &mut [u8],
+    snapshot: FileMetadataSnapshot,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<bool, SyncError> {
+    use super::delta::read_block;
+    let mut src = fs::File::open(source)?;
+    let mut dst = fs::File::open(target)?;
+    let mut other = vec![0; buffer.len()];
+    let mut read = 0_u64;
+    let matches = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(SyncError::Cancelled);
+        }
+        let count = read_block(&mut src, buffer)?;
+        let copied = read_block(&mut dst, &mut other)?;
+        read += count as u64;
+        if copied != count || buffer[..count] != other[..copied] {
+            break false;
+        }
+        if count == 0 {
+            break true;
+        }
+    };
+    let after = FileMetadataSnapshot::from_metadata(&fs::metadata(source)?)?;
+    if after.size != snapshot.size
+        || after.modified_epoch_millis != snapshot.modified_epoch_millis
+        || (matches && read != snapshot.size as u64)
+    {
+        return Err(SyncError::write_verification_failed(target.to_path_buf()));
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -924,6 +1002,129 @@ mod tests {
                 assert_eq!(fs::read(&target).unwrap(), b"good");
             }
         }
+    }
+
+    #[test]
+    fn delta_drift_and_interrupted_publication() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let config = Config::test_default(src.clone(), dst.clone());
+        let open = || {
+            LocalSyncEngine::new(
+                SqliteHashStore::new(
+                    &dir.path().join("ledger.db"),
+                    crate::db::StoreConfig::try_from(&config).unwrap(),
+                )
+                .unwrap(),
+                TargetSyncConfig::try_from_config(&config).unwrap(),
+            )
+        };
+        let path = Path::new("data");
+        for bad in [&b"XXXXBBBBCCCC"[..], b"XXXX"] {
+            let engine = open();
+            fs::write(src.join(path), b"AAAABBBBCCCC").unwrap();
+            engine.sync_file(path).unwrap();
+            fs::write(dst.join(path), bad).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(dst.join(path))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1234567890))
+                .unwrap();
+            fs::write(src.join(path), b"AAAABBBBDDDD").unwrap();
+            let previous = engine.db.get_file(path).unwrap();
+            let pending = engine
+                .sync_file_to_dest_core(path, &dst, &mut [0; 4], previous.as_ref())
+                .unwrap();
+            assert!(pending.is_some());
+            assert_eq!(fs::read(dst.join(path)).unwrap(), b"AAAABBBBDDDD");
+            assert!(engine.db.get_file(path).unwrap().is_none());
+            drop(engine);
+            fs::write(dst.join(path), b"XXXXBBBBDDDD").unwrap();
+            let restarted = open();
+            restarted.sync_file(path).unwrap();
+            assert_eq!(fs::read(dst.join(path)).unwrap(), b"AAAABBBBDDDD");
+            let expected: Vec<_> = b"AAAABBBBDDDD"
+                .chunks(4)
+                .map(|block| *blake3::hash(block).as_bytes())
+                .collect();
+            assert_eq!(restarted.db.get_block_hashes(path).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn verification_repairs_preserved_timestamps() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let config = Config::test_default(src.clone(), dst.clone());
+        let engine = LocalSyncEngine::new(
+            MockHashStore::new(),
+            TargetSyncConfig::try_from_config(&config).unwrap(),
+        );
+        for (path, original) in [("small", &b"good"[..]), ("large", b"AAAABBBBCCCC")] {
+            fs::write(src.join(path), original).unwrap();
+            engine.sync_file(Path::new(path)).unwrap();
+            let target = dst.join(path);
+            let modified = fs::metadata(&target).unwrap().modified().unwrap();
+            fs::write(&target, vec![0; original.len()]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            engine.run_verification_scan(&dst, &cancel).unwrap(),
+            ScanOutcome::Success { .. }
+        ));
+        assert_eq!(fs::read(dst.join("small")).unwrap(), b"good");
+        assert_eq!(fs::read(dst.join("large")).unwrap(), b"AAAABBBBCCCC");
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            engine.run_verification_scan(&dst, &cancel),
+            Err(SyncError::Cancelled)
+        ));
+    }
+    #[test]
+    fn failed_invalidation_leaves_both_targets_intact() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let path = Path::new("data");
+        fs::write(src.join(path), b"AAAABBBBCCCC").unwrap();
+        let target = |name: &str| {
+            let dst = dir.path().join(name);
+            fs::create_dir(&dst).unwrap();
+            let cfg = Config::test_default(src.clone(), dst.clone());
+            let engine = LocalSyncEngine::new(
+                MockHashStore::new(),
+                TargetSyncConfig::try_from_config(&cfg).unwrap(),
+            );
+            engine.sync_file(path).unwrap();
+            (engine, dst.join(path))
+        };
+        let (first, a) = target("first");
+        let (second, b) = target("second");
+        fs::write(src.join(path), b"AAAABBBBCCCCDDDD").unwrap();
+        first.db.set_error_hook(Some(Box::new(|op| {
+            (op == "delete_file").then(|| SyncError::validation("invalidation failed"))
+        })));
+        assert!(first.sync_file(path).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"AAAABBBBCCCC");
+        assert_eq!(fs::read(&b).unwrap(), b"AAAABBBBCCCC");
+        first.db.set_error_hook(None);
+        first.sync_file(path).unwrap();
+        assert_eq!(fs::read(a).unwrap(), b"AAAABBBBCCCCDDDD");
+        assert_eq!(second.db.get_block_hashes(path).unwrap().len(), 3);
+        assert_eq!(fs::read(b).unwrap(), b"AAAABBBBCCCC");
     }
 
     #[test]

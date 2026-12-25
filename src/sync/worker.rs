@@ -495,6 +495,31 @@ pub(crate) fn calculate_worker_poll_timeout(
     }
 }
 
+struct VerificationSchedule {
+    interval: std::time::Duration,
+    last: Instant,
+    delay: std::time::Duration,
+}
+
+impl VerificationSchedule {
+    fn new(interval: std::time::Duration, now: Instant) -> Self {
+        Self {
+            interval,
+            last: now,
+            delay: std::time::Duration::ZERO,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last) >= self.delay
+    }
+
+    fn finish(&mut self, now: Instant, success: bool, retry: std::time::Duration) {
+        self.last = now;
+        self.delay = if success { self.interval } else { retry };
+    }
+}
+
 /// Start a dedicated background worker thread for a specific target destination.
 ///
 /// The worker listens for filesystem events (file changes/deletions) on its channel
@@ -536,6 +561,8 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
             let mut state = SyncWorkerState::new(config.block_size_bytes());
             let debounce_dur = std::time::Duration::from_secs(config.debounce_seconds());
             let retry_dur = std::time::Duration::from_secs(config.retry_interval_seconds());
+            let mut verification = crate::config::verification_interval()
+                .map(|interval| VerificationSchedule::new(interval, Instant::now()));
             let drain_threshold = 1_000.min(max_pending_queue / 2);
 
             loop {
@@ -847,6 +874,28 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                     }
                 }
 
+                if let Some(schedule) = verification.as_mut()
+                    && schedule.due(Instant::now())
+                    && source_connectivity.is_online()
+                    && reachability.is_dest_online()
+                {
+                    let result = engine.run_verification_scan(reachability.active_dest(), &cancellation);
+                    let success = matches!(result, Ok(ScanOutcome::Success { .. }));
+                    match result {
+                        Err(SyncError::Cancelled) => break,
+                        Ok(ScanOutcome::DestinationUnreachable) => {
+                            reachability.mark_offline(observer.as_ref());
+                        }
+                        Ok(ScanOutcome::Success { synced }) => {
+                            tracing::info!(target_index, synced, "Content verification completed");
+                        }
+                        other => {
+                            tracing::warn!(target_index, ?other, "Content verification incomplete, scheduling retry");
+                        }
+                    }
+                    schedule.finish(Instant::now(), success, retry_dur);
+                }
+
                 if state.should_trigger_catchup_scan(
                     queue.pending_count(),
                     drain_threshold,
@@ -889,6 +938,19 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    #[test]
+    fn verification_schedule_retries_per_target() {
+        let now = Instant::now();
+        let mut schedule = VerificationSchedule::new(Duration::from_secs(60), now);
+        assert!(schedule.due(now));
+        schedule.finish(now, false, Duration::from_secs(5));
+        assert!(!schedule.due(now));
+        assert!(schedule.due(now + Duration::from_secs(5)));
+        schedule.finish(now, true, Duration::from_secs(5));
+        assert!(!schedule.due(now + Duration::from_secs(5)));
+        assert!(schedule.due(now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn test_calculate_worker_poll_timeout() {
