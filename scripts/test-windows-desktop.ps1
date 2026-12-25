@@ -384,6 +384,21 @@ function Wait-Exit([Diagnostics.Process] $Process, [int] $Code, [switch] $NoDial
     }
 }
 
+function Stop-TestProcess([Diagnostics.Process] $Process) {
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill()
+            if (-not $Process.WaitForExit(5000)) {
+                Add-Record 'Fixture process cleanup' 'Unavailable' "Process $($Process.Id) did not exit after termination."
+            }
+        }
+    } catch [InvalidOperationException] {
+        # A replacement or teardown may race this cleanup.
+    } catch {
+        Add-Record 'Fixture process cleanup' 'Unavailable' $_.Exception.Message
+    } finally { $Process.Dispose() }
+}
+
 function Get-TestLog([string] $AppData = $profile) {
     $logDir = Join-Path $AppData 'syncdir/logs'
     if (Test-Path -LiteralPath $logDir -PathType Container) {
@@ -438,6 +453,12 @@ function Test-Dialog([Diagnostics.Process] $Process, [string] $Title, [string] $
     [IO.File]::WriteAllText((Join-Path $evidencePath "$Name.txt"), $body.Replace($fixture, '<temporary-profile>'))
     Save-Dialog $window $Name
     if (-not [SyncdirDesktop]::SendDialogOk($window)) { throw "Could not dismiss the $Name dialog." }
+    # PostMessage returns before the message loop has destroyed the dialog.
+    $null = Wait-For "$Name dialog dismissal" {
+        -not ([SyncdirDesktop]::Windows() | Where-Object {
+            $_.ProcessId -eq $Process.Id -and $_.Handle -eq $window.Handle
+        })
+    } 5
     Add-Record $Name 'Passed' "Native dialog verified and dismissed for process $($Process.Id)."
 }
 
@@ -507,6 +528,12 @@ function Test-Sync([string] $Source, [string] $Destination, [string] $Name) {
             } catch [IO.IOException] { $false }
         }
     } 30
+    # PostMessage returns before the message loop has destroyed the dialog.
+    $null = Wait-For "$Name dialog dismissal" {
+        -not ([SyncdirDesktop]::Windows() | Where-Object {
+            $_.ProcessId -eq $Process.Id -and $_.Handle -eq $window.Handle
+        })
+    } 5
     Add-Record $Name 'Passed' "Target SHA-256 matched the source ($hash)."
 }
 
@@ -648,8 +675,9 @@ try {
                 throw 'A release cache was missing after rollback.'
             }
         }
-        if ([SyncdirDesktop]::ShowTrayMenu($tray)) {
-            try {
+        $exitId = 0
+        try {
+            if ([SyncdirDesktop]::ShowTrayMenu($tray)) {
                 $popup = Wait-For 'the previous executable tray menu' {
                     [SyncdirDesktop]::Windows() | Where-Object {
                         $_.ProcessId -eq $previous.Id -and $_.ClassName -eq '#32768' -and $_.Visible
@@ -657,14 +685,18 @@ try {
                 } 4
                 $exitId = [SyncdirDesktop]::FindPopupCommand($popup, 'Exit')
                 [SyncdirDesktop]::DismissPopup($popup)
-                if ($exitId -eq 0 -or -not [SyncdirDesktop]::SendMenuCommand($tray, $exitId)) {
-                    throw 'Could not resolve the previous executable Exit command from its menu.'
-                }
-                Wait-Exit $previous 0 -NoDialog
-                Add-Record 'Previous executable tray exit' 'Passed'
-            } catch {
-                Add-Record 'Previous executable tray exit' 'Unavailable' $_.Exception.Message
             }
+        } catch {
+            Add-Record 'Previous menu inspection' 'Unavailable' $_.Exception.Message
+        }
+        if ($exitId -eq 0) {
+            Add-Record 'Previous executable tray exit' 'Unavailable' 'The previous menu did not expose a verifiable Exit command. The checker cleaned up its process.'
+        } else {
+            if (-not [SyncdirDesktop]::SendMenuCommand($tray, $exitId)) {
+                throw 'Could not send the previous executable Exit command.'
+            }
+            Wait-Exit $previous 0 -NoDialog
+            Add-Record 'Previous executable tray exit' 'Passed'
         }
         $previousEvents = @($monitor.Snapshot())
         Add-Record 'Previous executable rollback' 'Passed' 'The same path, configuration and cache files supported live sync.'
@@ -681,16 +713,12 @@ try {
         $monitor.Dispose()
     }
     if ($fixtureReady) {
-        foreach ($child in @(Get-TestApps)) { $processes.Add($child) }
-        foreach ($child in $processes) {
-            try {
-                if (-not $child.HasExited) {
-                    $child.Kill()
-                    $null = $child.WaitForExit(5000)
-                }
-            } catch [InvalidOperationException] {
-                # A replacement or teardown may race this cleanup.
-            } finally { $child.Dispose() }
+        foreach ($child in $processes) { Stop-TestProcess $child }
+        # A reload can race an earlier failure. Rescan only the unique staged path
+        # after stopping the original process handles.
+        foreach ($attempt in 1..3) {
+            Start-Sleep -Milliseconds 100
+            foreach ($child in @(Get-TestApps)) { Stop-TestProcess $child }
         }
         try {
             Export-TestLog $profile 'desktop-events'

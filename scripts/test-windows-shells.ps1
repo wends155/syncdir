@@ -26,6 +26,7 @@ $p = Start-Process -FilePath $env:CHECK_EXE -ArgumentList $env:CHECK_ARG -Wait -
     -RedirectStandardOutput $env:CHECK_OUT -RedirectStandardError $env:CHECK_ERR
 exit $p.ExitCode
 '@
+    $reference = @{}
     foreach ($shell in 'cmd.exe', 'powershell.exe', 'pwsh.exe') {
         foreach ($flag in '--version', '--help') {
             $label = "$shell$flag"
@@ -57,6 +58,12 @@ exit $p.ExitCode
                     ($flag -eq '--help' -and $output -notmatch '--unregister-startup') -or
                     (Get-ChildItem -Force -LiteralPath $appDataPath)) {
                     throw "$label unexpected status ($($child.ExitCode)), streams or profile change"
+                }
+                $digest = (Get-FileHash -LiteralPath $info.Environment['CHECK_OUT']).Hash
+                if ($shell -eq 'cmd.exe') {
+                    $reference[$flag] = $digest
+                } elseif ($reference[$flag] -ne $digest) {
+                    throw "$label output differs from CMD byte for byte"
                 }
                 Write-Host "PASS $label (exit 0, redirected output, empty stderr)"
             } finally { $child.Dispose() }
