@@ -1,11 +1,11 @@
 # Behavioral Specification: syncdir
  
-> Behavior baseline: [v0.1.14](https://github.com/wends155/syncdir/tree/v0.1.14)
+> Behavior baseline: [v0.1.15](https://github.com/wends155/syncdir/tree/v0.1.15)
  
 | Field | Value |
 |-------|-------|
 | **Project** | syncdir |
-| **Version** | 0.1.14 |
+| **Version** | 0.1.15 |
 | **Last Updated** | 2026-12-25 |
 
 ---

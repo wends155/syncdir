@@ -16,14 +16,16 @@ With the default settings, syncdir chooses a write strategy by file size.
 2. In PowerShell, run the following from that folder. Adjust the version for a different release.
 
 ```powershell
-$zip = 'syncdir-v0.1.14-x86_64-windows.zip'
+$zip = 'syncdir-v0.1.15-x86_64-windows.zip'
 $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
-Expand-Archive $zip -DestinationPath .\syncdir-0.1.14
+Expand-Archive $zip -DestinationPath .\syncdir-0.1.15
 ```
 
 3. Exit any running instance. Start `syncdir.exe` from the extracted folder under the account that can access all shares. When upgrading, review your existing configuration first. Syncing can overwrite target edits.
 4. For a first test, use two separate, disposable directories. Add a file to the source, choose **Sync Now**, and compare both copies with `Get-FileHash`. Check `%APPDATA%\syncdir\logs` for errors. Logs rotate daily with up to seven files.
+
+**Upgrading from v0.1.14** — Choose **Exit** in the tray before replacing `syncdir.exe`. You can keep your configuration and cache. If you use **Start on System Startup**, keep the executable at the same path or run `--register-startup` from the new location to update the sign-in command.
 
 ## Usage / Quick Start
 

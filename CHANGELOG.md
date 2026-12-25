@@ -5,11 +5,16 @@ All notable changes to the `syncdir` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [v0.1.15] - 2026-12-25
+
+### Changed
 
 - The Windows release executable launches from Explorer, at sign-in and after a successful reload without opening a console. Debug builds retain a console.
 - First-time setup and fatal startup failures show actionable dialogs on interactive launches. Sign-in diagnostics go to the log when available. Failed reload handoffs give instructions for restarting manually.
 - CLI commands retain their output streams and exit codes. Interactive `cmd.exe` can return the prompt before a Windows GUI executable exits. Use the [explicit-wait CLI example](README.md#cli-options) to capture output and status in automation.
+
+### Added
+- Hosted Windows tests exercise native dialogs, file synchronization, three reloads, rejected configuration changes, shutdown and rollback to v0.1.14. They compare redirected CLI output across CMD, Windows PowerShell and PowerShell 7.
 - Windows CI checks the executable subsystem, CLI output and unattended startup. Packaging repeats checks against the extracted ZIP and verifies its checksum.
 
 ## [v0.1.14] - 2026-12-25
