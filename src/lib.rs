@@ -6,6 +6,14 @@
 //! or mapped SMB network shares) in real-time. It operates within the user login session to inherit
 //! appropriate user permissions for accessing network drives.
 //!
+//! The release executable uses the Windows GUI subsystem so normal launches,
+//! sign-in and reloads can run in the notification area without a console.
+//! Debug builds keep the console. CLI commands preserve inherited output
+//! handles and may attach to an existing parent console. The process borrows
+//! inherited handles without closing them. A shell can resume before a GUI
+//! executable exits, so automation should explicitly wait for its exit status.
+//! Unattended sign-in launches use log diagnostics to keep sign-in free of prompts.
+//!
 //! ## Recovery model
 //!
 //! The size thresholds below are configurable defaults. Small files are staged

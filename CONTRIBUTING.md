@@ -13,11 +13,27 @@ cargo +stable test --locked --all-features --no-fail-fast
 cargo +stable test --locked --doc --all-features
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo +stable doc --locked --no-deps --all-features
+cargo +stable build --locked --release
+./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe -DebugExe ./target/debug/syncdir.exe
 ```
 
 Run the commands individually and resolve failures before submitting. The full test command includes doctests. The separate doc test command isolates example failures. Open `target\doc\syncdir\index.html` to review the generated API. The project script `./scripts/check-quality.ps1` also runs ast-grep when its `sg` command is installed.
 
 Update the [operator guide](README.md), [architecture](architecture.md) and [specification](spec.md) when behavior changes. Preview Mermaid diagrams on GitHub and follow local links. Check the [Windows workflow](.github/workflows/windows.yml) on the proposed commit.
+
+The startup checker requires a session free of any running syncdir. Its subprocesses use disposable APPDATA directories and bounded waits. The routing tests use mock registry, dialog and restart callbacks. Keep the ignored HKCU registry test disabled on shared runners. To check a ZIP and its adjacent `.sha256` file, use `./scripts/test-windows-startup.ps1 -ZipPath ./dist/<archive>.zip` with the actual archive name.
+
+## Interactive Windows sign-off
+
+Use a disposable profile or VM and independent local test folders. Record the Windows build, shell and terminal host, rustc version, tested executable and observed results.
+
+1. From Explorer, launch the extracted release with no config and follow the setup dialog. Run the configured executable twice and confirm one icon and no console flash. Sync a test file and compare hashes.
+2. Register from a path containing spaces and non-ASCII characters, sign out and back in, then check the icon, log trigger and sync. Check for a console flash or modal. Unregister and restore the test account's original setting.
+3. Reload three times after valid configuration changes and check that each leaves one working daemon. Reject an invalid reload and check that the current worker continues. Try an invalid configuration with manual and unattended startup and check the diagnostics and exit status.
+4. In interactive cmd.exe, Windows PowerShell and PowerShell 7, including Windows Terminal, record prompt timing, output, redirection and status. Compare direct invocation, pipelines and the [explicit-wait example](README.md#cli-options) against the previous executable.
+5. Exit from the tray, confirm workers shut down and the final log entry is present. Start the known-good previous version at the same path and confirm it can still use the disposable configuration and cache.
+
+Run the Windows and packaging workflows manually on the branch and record both run URLs and the commit. Complete desktop sign-off before publishing.
 
 ## Exercise recovery safely
 
@@ -34,6 +50,6 @@ Record operating system, filesystem, share type, timestamps and results. Hosted 
 ## Release checklist for maintainers
 
 1. Align the Cargo package and lockfile versions, date the changelog, and review Windows CI. Check that the tag is new and points to the intended commit.
-2. Pushing a version tag triggers [Windows packaging](.github/workflows/package.yml). The [release script](scripts/build-release.ps1) runs quality checks, builds the optimized binary, checks CRT dependencies when dumpbin is available and packages the executable, license and README. Check the log for skipped checks.
+2. Pushing a version tag triggers [Windows packaging](.github/workflows/package.yml). The [release script](scripts/build-release.ps1) runs quality checks, builds and checks the optimized binary, checks CRT dependencies when dumpbin is available and packages the executable, license and README. The workflow verifies the checksum and extracted executable before uploading the artifact. Check the log for skipped checks.
 3. Create a draft release for the same tag. Run [Stage Windows release assets](.github/workflows/stage.yml) from main with the successful tag packaging run ID. This uploads the ZIP and checksum to the draft.
 4. Download both files, compare SHA-256 using the [installation instructions](README.md#install-on-windows-x64), inspect the archive and review release notes before publishing. Verify the public links afterwards.

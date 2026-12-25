@@ -130,7 +130,7 @@ syncdir/
 * **Does NOT own**: Config parsing, sync execution (delegates to `SyncEngine` worker threads).
 
 ### `main`
-* **Owns**: Application entry point, CLI argument parsing, single-instance process mutex acquisition (`acquire_single_instance_mutex` / `SingleInstanceGuard`), dual-writer logging setup, system diagnostic telemetry collection (`SystemDiagnosticInfo::collect()`), panic hook registration, process restart handoff (dropping mutex guard before spawning new process), and `WinitStatusObserver` adapter connecting `start_sync_worker` to the tray event loop.
+* **Owns**: The entry point and daemon initialization. Private modules handle launch routing, startup reports, process restart and Win32 console, mutex and dialog operations. The `WinitStatusObserver` forwards worker status to the tray event loop.
 * **Does NOT own**: Filesystem watching, tray menu construction, or SQLite database operations.
 
 ### `tray`
@@ -191,9 +191,7 @@ syncdir/
 
 ## 9. Observability & Logging
 * **Framework**: `tracing` with `tracing-subscriber`.
-* **Outputs**:
-  * Dev: Stdout
-  * Prod: `%APPDATA%\syncdir\logs\syncdir.log.YYYY-MM-DD` (daily log rotation via `tracing-appender`)
+* Both profiles write to `%APPDATA%\syncdir\logs\syncdir.log.YYYY-MM-DD` with daily rotation and a seven-file limit. Debug builds also trace to stdout. The CLI dispatches before tracing is initialized.
 * **Log Levels**: `INFO` for file copy telemetry and target reachability, `WARN` for recoverable errors/unreachable targets, `ERROR` for crashes/network loss, `DEBUG` for file block comparisons.
 
 ## 10. Testing Strategy
@@ -282,7 +280,35 @@ flowchart TD
 
 The engine checks the target against the **previous** record. A source edit can therefore reuse unchanged target blocks. The two-second tolerance applies only to destination time. A verification pass reads matching candidates before trusting them. Unknown or future archive times count toward the 10 GiB cap but are protected from pruning. The 30-day age limit does not guarantee 30 days of retention.
 
-### Startup, recovery and shutdown
+### Executable launch and restart
+
+```mermaid
+flowchart TD
+    Entry[Classify launch arguments] --> Mode{Launch mode}
+    Mode -->|CLI| Streams[Preserve redirects and attach to parent console if needed]
+    Streams --> Command[Run command, flush streams and return status]
+    Mode -->|Interactive or sign-in| Lock{Acquire session mutex}
+    Lock -->|Existing instance| Duplicate[Exit successfully]
+    Lock -->|Acquired| Logging[Initialize file logging and hold writer guard]
+    Lock -->|Error| Report{Report startup outcome}
+    Logging -->|Error| Report
+    Logging -->|Ready| Config{Load and validate configuration}
+    Config -->|Template created or fatal error| Report
+    Config -->|Valid| Tray[Run daemon and tray]
+    Tray -->|Fatal error| Report
+    Tray -->|Exit or accepted reload| Stop[Shut down workers and tray]
+    Stop -->|Exit| Flush[Drop log writer guard and return status]
+    Stop -->|Reload| Restart[Release mutex and spawn current executable directly]
+    Restart -->|Spawned| Flush
+    Restart -->|Lookup or spawn failed| Report
+    Report -->|Interactive or reload| Dialog[Show native guidance]
+    Report -->|Sign-in| Flush
+    Dialog --> Flush
+```
+
+Reports go to the file log when logging has started, or stderr when available before initialization. The writer guard stays in scope through the final diagnostic on ordinary exit. The panic hook requests immediate process exit, which can interrupt log delivery.
+
+### Worker startup, recovery and shutdown
 
 ```mermaid
 sequenceDiagram

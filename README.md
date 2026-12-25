@@ -27,7 +27,11 @@ Expand-Archive $zip -DestinationPath .\syncdir-0.1.14
 
 ## Usage / Quick Start
 
-On first launch, syncdir creates `%APPDATA%\syncdir\config.toml` and exits. Edit the paths, save the file and start syncdir again. Look for its icon in the notification area.
+The release executable runs in the Windows notification area without a console. Debug builds retain a console and also write daemon logs to stdout.
+
+If the configuration file is missing, syncdir creates `%APPDATA%\syncdir\config.toml` and exits. An interactive launch shows the full path in a setup dialog. At Windows sign-in, syncdir writes the instructions to its log and exits without a dialog. Edit the paths, save the file and start syncdir again. Look for the icon in the notification area, including its overflow menu.
+
+Choose **View Logs** from the tray menu or open `%APPDATA%\syncdir\logs`. Choose **Exit** from the tray menu to stop synchronization and shut down.
 
 ### Configuration
 
@@ -100,7 +104,18 @@ Use `"C:/Data"` or a literal string such as `'C:\Data'`. For a UNC share use `'\
 - `syncdir --version` or `-v`: Prints current package version.
 - `syncdir --register-startup`: Adds `syncdir` to the Windows Startup Registry (HKCU Run key).
 - `syncdir --unregister-startup`: Removes `syncdir` from the Windows Startup Registry.
-- `syncdir --autostart`: Starts the background sync daemon (invoked automatically by Windows on startup).
+- `syncdir --autostart`: Starts the daemon unattended. Windows passes this flag at sign-in.
+
+For scripts that need an exit code or complete output before continuing, wait for the process and redirect both streams. For example, run this in PowerShell from the directory containing `syncdir.exe`.
+
+```powershell
+$process = Start-Process -FilePath .\syncdir.exe -ArgumentList '--help' -Wait -PassThru `
+    -RedirectStandardOutput .\syncdir-stdout.txt -RedirectStandardError .\syncdir-stderr.txt
+$process.ExitCode
+Get-Content -LiteralPath .\syncdir-stdout.txt
+```
+
+An interactive `cmd.exe` prompt can return before a GUI application exits. The command still has its own exit code, which an explicit wait can retrieve.
 
 ## Operational limits
 

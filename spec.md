@@ -578,11 +578,44 @@ syncdir [OPTIONS]
 |--------|-------------|--------|-----------|
 | `--help`, `-h` | Prints version, description, copyright (`(c) 2026 Wendell Saligan`), repository URL, and usage options | Prints to stdout | `0` |
 | `--version`, `-v` | Prints current package version and copyright | Prints to stdout | `0` |
-| `--register-startup` | Registers the daemon in Windows startup registry | Writes HKCU run key (with `--autostart` suffix) | `0` (success), `1` (registry error) |
-| `--unregister-startup` | Unregisters the daemon from Windows startup registry | Deletes HKCU run key | `0` (success), `1` (registry error) |
-| `--autostart` | Windows Auto-Start trigger | Starts background sync daemon | — |
+| `--register-startup` | Registers the daemon in Windows startup registry | Writes the quoted executable path with `--autostart` to HKCU Run. Reports success on stdout and failures on stderr. | `0` (success), `1` (error) |
+| `--unregister-startup` | Unregisters the daemon from Windows startup registry | Removes the HKCU Run entry. Reports success on stdout and failures on stderr. | `0` (success), `1` (error) |
+| `--autostart` | Windows Auto-Start trigger | Requests an unattended daemon launch. | See launch outcomes |
 
-If no options are specified, the daemon starts the background sync. It defaults to looking for `%APPDATA%\syncdir\config.toml` (loading configuration and initializing DB / tray loop).
+Help takes precedence over version, then registration, unregistration and autostart. Unknown options are ignored. CLI commands run before the daemon's single-instance check and tracing. The CLI keeps inherited output streams and can try to attach to the parent's existing console if a stream is missing. Shell waiting depends on the caller. Automation can explicitly wait and redirect both streams.
+
+### Launch outcomes
+
+| Launch or event | Behavior | Process outcome |
+|---|---|---|
+| Release with valid config | Run from the notification area with file logging. | Runs until a tray exit or fatal error. |
+| Sign-in with valid config | Start the same daemon, keep startup prompts disabled and log the Windows Auto-Start trigger. | Runs until a tray exit or fatal error. |
+| Interactive missing config | Create `%APPDATA%\syncdir\config.toml` and show a dialog with the full path and edit instructions. | Exit `0` without workers. |
+| Unattended missing config | Create the same template and log the instructions. | Exit `0` without a dialog or workers. |
+| Interactive fatal startup error | Report one actionable native message. Record the details when logging is available. | Exit `1`. |
+| Unattended fatal startup error | Log the issue or send the diagnostic to available stderr before log setup. If neither is available the failure may leave no durable diagnostic. | Exit `1` without a dialog. |
+| Existing instance | Leave the current daemon alone. Write the duplicate notice to available stderr. | Exit `0`. |
+| Missing source with valid config | Start in degraded mode and retry according to sync settings. | Daemon remains running. |
+| Accepted reload | Shut down workers and the old tray, release the mutex and spawn the executable directly. | Old process exits `0` on handoff. A lookup or spawn failure reports recovery instructions and exits `1`. |
+| Rejected reload | Report the failure from the tray and keep the current daemon. | No exit or child. |
+| Debug build | Keep the Windows console subsystem and add daemon traces on stdout. | Same exit statuses. |
+
+### Windows startup regression checks
+
+| ID | Automated coverage |
+|---|---|
+| W01 | `Assert-PeSubsystem` validates debug subsystem 3 and release subsystem 2. |
+| W02 | `Test-Cli` checks help, version, aliases, exit status, stderr and CLI profile isolation. |
+| W03 | `Test-Cli` exercises redirect combinations, a pipeline and a real early stderr diagnostic. `startup_cli_uses_expected_stream_and_registry_status` asserts registration-specific routing with an injected failure. |
+| W04 | `Test-InstanceRouting` holds a fixture mutex while running CLI commands and trying a duplicate launch. `cli_routing_precedes_single_instance_check` tests private dispatch and precedence. |
+| W05 | `startup_command_quotes_path_with_spaces_and_unicode` and `startup_cli_uses_expected_stream_and_registry_status` check path quoting and the mock backend. |
+| W06 | `Test-Autostart` runs missing and malformed configuration cases with isolated APPDATA. |
+| W07 | `startup_failures_report_once_without_exposing_raw_configuration` and `template_reports_full_path_and_never_overwrites_config` use a dialog recorder and filesystem fixtures. |
+| W08 | `restart_releases_guard_and_requests_one_direct_child` injects lookup and spawn outcomes. `invalid_reload_reports_once_without_requesting_restart` checks the rejection path. |
+| W09 | `cli_console_attachment_preserves_individual_redirects`, `cli_without_parent_console_leaves_available_output_usable` and `cli_already_attached_fills_only_missing_streams` simulate console states. |
+| W10 | The startup checker's `-ZipPath` mode verifies SHA-256 and reruns PE and CLI checks after extraction. |
+
+The [interactive sign-off](CONTRIBUTING.md#interactive-windows-sign-off) covers visible console behavior, actual sign-in, interactive shell timing and live tray lifecycle on a Windows desktop.
 
 ---
 
@@ -609,3 +642,4 @@ See [Windows CI](https://github.com/wends155/syncdir/actions/workflows/windows.y
 ### 7. Development & Release Automation Scripts (`scripts/`)
 - `scripts/check-quality.ps1`: Code quality pipeline executing formatting, linter, tests, and static analysis.
 - `scripts/build-release.ps1`: Release compilation and artifact packaging with static MSVC CRT linking.
+- `scripts/test-windows-startup.ps1`: Startup, CLI and package regression checks on Windows.
