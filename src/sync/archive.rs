@@ -18,16 +18,42 @@ pub(crate) fn prune_archive(
     max_age_days: u64,
     max_bytes: u64,
 ) -> Result<(), SyncError> {
-    if !archive_dir.exists() {
+    prune_at(archive_dir, max_age_days, max_bytes, SystemTime::now())
+}
+
+fn archive_timestamp(path: &Path) -> Option<SystemTime> {
+    let mut parts = path.iter().next()?.to_str()?.splitn(3, '_');
+    let millis = parts.next()?;
+    let nonce = parts.next()?;
+    if parts.next()?.is_empty()
+        || nonce.len() != 4
+        || !nonce
+            .bytes()
+            .chain(millis.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis.parse().ok()?))
+}
+
+fn prune_at(
+    archive_dir: &Path,
+    max_age_days: u64,
+    max_bytes: u64,
+    now: SystemTime,
+) -> Result<(), SyncError> {
+    if !archive_dir.try_exists()? {
         return Ok(());
     }
     let max_age = std::time::Duration::from_secs(max_age_days.saturating_mul(86_400));
-    let now = SystemTime::now();
 
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
 
     fn collect_files(
+        root: &Path,
+        now: SystemTime,
         dir: &Path,
         files: &mut Vec<(PathBuf, u64, SystemTime)>,
         total_bytes: &mut u64,
@@ -54,26 +80,35 @@ pub(crate) fn prune_archive(
             let ft = entry.file_type()?;
             let path = entry.path();
             if ft.is_dir() {
-                collect_files(&path, files, total_bytes, depth + 1)?;
+                collect_files(root, now, &path, files, total_bytes, depth + 1)?;
             } else if ft.is_file()
                 && let Ok(meta) = entry.metadata()
             {
                 let len = meta.len();
-                // Use archive creation time, not payload mtime.
-                // std::fs::rename preserves mtime; created() reflects when the entry
-                // arrived in the archive directory, which is the correct retention anchor.
-                let archive_time = meta
-                    .created()
-                    .or_else(|_| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                *total_bytes += len;
+                *total_bytes = total_bytes.saturating_add(len);
+                let Some(archive_time) = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(archive_timestamp)
+                    .filter(|time| *time <= now)
+                else {
+                    tracing::warn!(path=%path.display(),"Preserving entry with unknown or future archive time");
+                    continue;
+                };
                 files.push((path, len, archive_time));
             }
         }
         Ok(())
     }
 
-    let _ = collect_files(archive_dir, &mut files, &mut total_bytes, 0);
+    collect_files(
+        archive_dir,
+        now,
+        archive_dir,
+        &mut files,
+        &mut total_bytes,
+        0,
+    )?;
 
     // Evict files older than max_age_days based on archive entry time
     files.retain(|(path, len, archive_time)| {
@@ -100,6 +135,13 @@ pub(crate) fn prune_archive(
         }
     }
 
+    if total_bytes > max_bytes {
+        tracing::warn!(
+            total_bytes,
+            max_bytes,
+            "Archive remains over capacity after pruning eligible files"
+        );
+    }
     Ok(())
 }
 
@@ -265,9 +307,21 @@ mod tests {
         engine.sync_file(Path::new("doomed.txt")).unwrap();
         assert!(dest.join("doomed.txt").exists());
 
-        // Delete it
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let old = SystemTime::now() - std::time::Duration::from_secs(60 * 86400);
+            let file = fs::File::options()
+                .write(true)
+                .open(dest.join("doomed.txt"))
+                .unwrap();
+            file.set_times(fs::FileTimes::new().set_created(old).set_modified(old))
+                .unwrap();
+            assert!(file.metadata().unwrap().created().unwrap() <= old);
+        }
         engine.delete_file(Path::new("doomed.txt")).unwrap();
 
+        engine.prune_destination_archive(&dest).unwrap();
         // Original dest file should be gone
         assert!(!dest.join("doomed.txt").exists());
 
@@ -336,12 +390,44 @@ mod tests {
     }
 
     #[test]
+    fn retention_uses_first_component_and_protects_unknown_entries() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let now = UNIX_EPOCH + std::time::Duration::from_millis(86_401_000);
+        let nested = root.join("999_0001_dir_a_1");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("nested"), b"x").unwrap();
+        for name in [
+            "1001_0002_new",
+            "1000_0000_boundary",
+            "legacy",
+            "86401001_0000_future",
+            "1_bad_name",
+        ] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        prune_at(root, 1, u64::MAX, now).unwrap();
+        assert!(!nested.join("nested").exists());
+        assert!(root.join("1000_0000_boundary").exists());
+        prune_at(root, 1, 4, now).unwrap();
+        assert!(!root.join("1000_0000_boundary").exists());
+        for name in [
+            "1001_0002_new",
+            "legacy",
+            "86401001_0000_future",
+            "1_bad_name",
+        ] {
+            assert!(root.join(name).exists());
+        }
+    }
+
+    #[test]
     fn test_prune_archive_retention() {
         let temp = tempdir().unwrap();
         let archive = temp.path().join(".syncdir_archive");
         std::fs::create_dir_all(&archive).unwrap();
-        let f1 = archive.join("old.txt");
-        let f2 = archive.join("new.txt");
+        let f1 = archive.join("1000_0001_old.txt");
+        let f2 = archive.join("2000_0002_new.txt");
         std::fs::write(&f1, vec![0u8; 100]).unwrap();
         std::fs::write(&f2, vec![0u8; 200]).unwrap();
 

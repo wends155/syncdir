@@ -127,3 +127,7 @@ Refer to [architecture.md](file:///c:/Users/WSALIGAN/code/syncdir/architecture.m
 ## License
 
 This project is licensed under the MIT License.
+
+### Archive retention
+
+The first component under `.syncdir_archive` records the time of deletion in epoch milliseconds and a four-digit nonce. Cleanup uses that time for nested files too. Files expire after 30 days. Above 10 GiB, cleanup can remove younger entries, oldest first. Unknown or future timestamps count toward the limit but are preserved with a warning. Review those entries manually if the archive stays over capacity.
