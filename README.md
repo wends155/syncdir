@@ -6,8 +6,8 @@
 
 `syncdir` is a lightweight, low-footprint Windows background utility that mirrors a local source folder to one or more target destination directories (such as local folders or mapped network shares) in real-time. It operates within the user login session to inherit appropriate permissions for accessing network drives.
 
-To minimize network bandwidth and disk IO, `syncdir` uses a signature-based block-level delta synchronization mechanism:
-- Files smaller than 10 MiB are fully overwritten on change.
+With the default settings, syncdir chooses a write strategy by file size.
+- Files smaller than 10 MiB are staged beside the target and renamed after the configured checks.
 - Files 10 MiB or larger are segmented into 1 MiB blocks. When the destination still matches its cached snapshot, syncdir writes only changed blocks. Otherwise it rebuilds the file from the source.
 
 ## Install on Windows x64
@@ -136,7 +136,7 @@ $env:SYNCDIR_VERIFY_SECONDS = "86400"
 .\syncdir.exe
 ```
 
-Each target worker runs a verification scan when both sides are online, then waits the configured interval after success. Incomplete scans retry after the configured retry interval. Leave the variable unset or set it to zero before launch to disable scheduling. The default is off.
+Each target worker runs a verification scan when both sides are online, then waits the configured interval after success. Incomplete scans retry after the configured retry interval. Leave the variable unset or set it to zero before launch to disable scheduling. The default is off. Invalid numeric input logs a warning and disables scheduling. This variable is separate from TOML.
 
 A verification scan performs normal reconciliation, including configured deletion archiving, and compares bytes before trusting cached files. It repairs differences from the source. Expect reads of both copies of unchanged files and extra network traffic on SMB. Schedule accordingly. Library callers can request one pass with `SyncEngine::run_verification_scan` on a local engine and a cancellation flag.
 

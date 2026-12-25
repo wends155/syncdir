@@ -21,9 +21,9 @@
 | Function / Struct | Signature | Returns | Errors |
 |-------------------|-----------|---------|--------|
 | `Config::load` | `(path: &Path) -> Result<Config, SyncError>` | `Config` | `SyncError::Io` (read failed), `SyncError::Config` (parse failure) |
-| `Config::validate` | `(&self) -> Result<(), SyncError>` | `()` | `SyncError::Validation` (invalid parameters, relative paths, or missing destination directories) |
+| `Config::validate` | `(&self) -> Result<(), SyncError>` | `()` | `SyncError::Validation` (invalid parameters, overlapping or relative paths, or an empty destination list) |
 | `Config::resolved_source_dir` | `(&self) -> &Path` | `&Path` | — (pure non-blocking getter) |
-| `Config::destinations` | `(&self) -> &DestinationCollection` | `&DestinationCollection` | — |
+| `Config::destinations` | `(&self) -> &[TargetDir]` | `&[TargetDir]` | — |
 | `Config::resolved_dest_dirs` | `(&self) -> Vec<PathBuf>` | `Vec<PathBuf>` | — |
 | `Config::target_configs` | `(&self) -> Vec<TargetSyncConfig>` | `Vec<TargetSyncConfig>` | — |
 | `Config::builder` | `(source_dir: impl Into<PathBuf>) -> ConfigBuilder` | `ConfigBuilder` | — |
@@ -34,7 +34,7 @@
 | `ConfigBuilder::build` | `(self) -> Config` | `Config` | — |
 | `ConfigBuilder::try_build` | `(self) -> Result<Config, SyncError>` | `Config` | `SyncError::Validation` |
 | `TargetDir::new` | `(path: impl Into<PathBuf>) -> Self` | `TargetDir` | — |
-| `TargetDir::validate` | `(&self, role: &str) -> Result<(), SyncError>` | `()` | `SyncError::Validation` (invalid drive or UNC syntax) |
+| `TargetDir::validate` | `(&self, role: TargetRole) -> Result<(), SyncError>` | `()` | `SyncError::Validation` (invalid drive or UNC syntax) |
 | `TargetDir::as_path` | `(&self) -> &Path` | `&Path` | — |
 | `TargetDir::to_path_buf` | `(&self) -> PathBuf` | `PathBuf` | — |
 | `DestinationCollection::new` | `(destinations: impl IntoIterator<Item = TargetDir>) -> Self` | `DestinationCollection` | — (case-insensitive dedup) |
@@ -43,8 +43,8 @@
 | `DestinationCollection::is_empty` | `(&self) -> bool` | `bool` | — |
 | `DestinationCollection::get` | `(&self, idx: usize) -> Option<&TargetDir>` | `Option<&TargetDir>` | — |
 | `DestinationCollection::to_path_bufs` | `(&self) -> Vec<PathBuf>` | `Vec<PathBuf>` | — |
-| `TargetSyncConfig::from_config` | `(config: &Config, dest_dir: PathBuf) -> Self` | `TargetSyncConfig` | — |
-| `TargetSyncConfig::builder` | `(source_dir: impl Into<PathBuf>, dest_dir: impl Into<PathBuf>) -> TargetSyncConfigBuilder` | `TargetSyncConfigBuilder` | — |
+| `TargetSyncConfig::from_config` | `(config: &Config, dest_dir: impl Into<TargetDir>) -> Self` | `TargetSyncConfig` | — |
+| `TargetSyncConfig::builder` | `(source_dir: impl Into<PathBuf>, dest_dir: impl Into<TargetDir>) -> TargetSyncConfigBuilder` | `TargetSyncConfigBuilder` | — |
 | `TargetSyncConfig::block_size_nonzero` | `(&self) -> std::num::NonZeroU64` | `NonZeroU64` | — (safely defaults to 64KB on zero) |
 | `TargetSyncConfigBuilder::build` | `(self) -> Result<TargetSyncConfig, SyncError>` | `TargetSyncConfig` | `SyncError::Validation` |
 | `preprocess_config_toml` | `(raw_toml: &str) -> String` | `String` | — (preserves multi-line arrays and quotes) |
@@ -212,7 +212,7 @@ GIVEN a source file $\ge$ 10 MiB where blocks 2 and 3 were modified
 AND the destination matches its previous record and uses default block settings
 WHEN `sync_file` is called
 THEN the file is read in a single streaming pass
-AND modified blocks 2 and 3 are coalesced into a single contiguous `DirtyBlockRange` write (2MB seek and 2MB write)
+AND modified blocks 2 and 3 are coalesced into a single contiguous `DirtyBlockRange` write (2 MiB offset and 2 MiB write)
 AND destination file length is trimmed via `set_len` to avoid tail remnants
 
 [HAPPY] Write verification retry with exponential backoff
@@ -320,7 +320,7 @@ THEN operations are executed against the active resolved UNC share path
 
 | Function / Component | Signature | Returns | Errors |
 |----------------------|-----------|---------|--------|
-| `run_tray` | `<H: TrayActionHandler + ?Sized>(event_loop: EventLoop<UserEvent>, action_handler: Arc<H>, dests: Vec<DestinationState>) -> Result<TrayExitReason, SyncError>` | `TrayExitReason` | `SyncError::Tray` |
+| `run_tray` | `<H: TrayActionHandler + ?Sized>(event_loop: EventLoop<UserEvent>, destinations: Vec<DestinationState>, handler: Arc<H>) -> Result<TrayExitReason, SyncError>` | `TrayExitReason` | `SyncError::Tray` |
 | `open_path` | `(path: &Path) -> Result<(), SyncError>` | `()` | Requires verified `%SystemRoot%\explorer.exe` |
 | `TrayController::new` | `(...) -> Result<Self, SyncError>` | `TrayController<H>` | `SyncError::Tray` |
 | `DestinationState::new` | `(path: impl Into<PathBuf>, is_online: impl Into<ConnectivityState>) -> Self` | `DestinationState` | — |
@@ -385,12 +385,13 @@ THEN operations are executed against the active resolved UNC share path
 | `SyncError::Db` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | SQLite database errors |
 | `SyncError::Config` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | TOML parse or validation errors |
 | `SyncError::Validation` | `(String)` | Semantic configuration validation errors |
-| `SyncError::WriteVerificationFailed` | `{ path: PathBuf }` | Distinct retryable write integrity failure |
+| `SyncError::WriteVerificationFailed` | `{ path, block_index, expected_hash, actual_hash }` | Block index and hashes are optional. |
+| `SyncError::Cancelled` | Unit variant | Cooperative cancellation |
 | `SyncError::LockPoison` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | Mutex poisoning errors |
 | `SyncError::Watcher` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | Directory watcher errors |
 | `SyncError::Tray` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | GUI / Tray notification errors |
 | `SyncError::Registry` | `(String, #[source] Option<Box<dyn Error + Send + Sync>>)` | Windows registry errors |
-| `is_network_offline_io` | `(io_err: &std::io::Error) -> bool` | Maps 9 standard `ErrorKind` variants (TimedOut, ConnectionReset, ConnectionAborted, NotConnected, BrokenPipe, NetworkUnreachable, HostUnreachable, NetworkDown, ConnectionRefused) and 11 Win32 error codes (53, 59, 64, 65, 67, 121, 1326) |
+| `is_network_offline_io` | `(io_err: &std::io::Error) -> bool` | Maps 9 standard `ErrorKind` variants (TimedOut, ConnectionReset, ConnectionAborted, NotConnected, BrokenPipe, NetworkUnreachable, HostUnreachable, NetworkDown, ConnectionRefused) and the [Win32 offline error codes](src/error.rs) |
 
 ---
  
