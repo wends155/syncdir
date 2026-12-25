@@ -35,6 +35,10 @@ jobs:
           }
           Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP/rollback"
           Write-Host "Interactive session $([Environment]::UserInteractive), Explorer count $(@(Get-Process explorer -ErrorAction SilentlyContinue).Count)"
+      - name: Check Windows dialogs and tray lifecycle
+        run: |
+          ./scripts/test-windows-desktop.ps1 -Exe ./target/release/syncdir.exe `
+            -EvidenceDir ./evidence/desktop -PreviousExe "$env:RUNNER_TEMP/rollback/syncdir.exe"
       - name: Collect test evidence
         if: always()
         uses: actions/upload-artifact@v4

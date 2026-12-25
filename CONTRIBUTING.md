@@ -23,6 +23,16 @@ Update the [operator guide](README.md), [architecture](architecture.md) and [spe
 
 The startup checker requires a session free of any running syncdir. Its subprocesses use disposable APPDATA directories and bounded waits. The routing tests use mock registry, dialog and restart callbacks. Keep the ignored HKCU registry test disabled on shared runners. To check a ZIP and its adjacent `.sha256` file, use `./scripts/test-windows-startup.ps1 -ZipPath ./dist/<archive>.zip` with the actual archive name.
 
+## Hosted Windows desktop tests
+
+The [desktop workflow](.github/workflows/windows-desktop-tests.yml) builds the release executable on a disposable Windows runner. It runs on pull requests, pushes to main and manual dispatch. To repeat a run after the workflow lands on main, select **Actions → Windows desktop tests → Run workflow** and choose the branch. Match the run SHA to the commit under review.
+
+The [shell checks](scripts/test-windows-shells.ps1) exercise help and version in a CMD batch file and via `Start-Process -Wait -PassThru` in Windows PowerShell and PowerShell 7. Inspect the exit status in the job log and the separate output files in the seven-day `windows-desktop` artifact. The workflow checks the published v0.1.14 ZIP against a pinned SHA-256 before running the rollback test. Update the URL and digest together after verifying any new baseline.
+
+The [desktop harness](scripts/test-windows-desktop.ps1) needs a disposable Windows session free of other syncdir instances. It uses temporary profiles and test folders. Debug logging records process-specific menu IDs so the harness can send Reload and Exit directly to the candidate's tray window. Keep the real registry test disabled. Launching with `--autostart` exercises the login code path without signing out.
+
+Check the evidence for skipped cases. A passing hosted job cannot establish visible tray placement, momentary console flashes, actual sign-in or interactive shell prompt timing. Use the checklist below before release.
+
 ## Interactive Windows sign-off
 
 Use a disposable profile or VM and independent local test folders. Record the Windows build, shell and terminal host, rustc version, tested executable and observed results.
