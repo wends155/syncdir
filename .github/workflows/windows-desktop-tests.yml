@@ -1,0 +1,45 @@
+name: Windows desktop tests
+
+on:
+  push:
+    branches: [main, feat/tray-only-startup]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build release
+        run: cargo +stable build --release --locked
+      - name: Check subsystem, CLI routing and unattended diagnostics
+        run: ./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe
+      - name: Exercise CMD and both PowerShell hosts
+        run: ./scripts/test-windows-shells.ps1 -Exe ./target/release/syncdir.exe -EvidenceDir ./evidence/shells
+      - name: Verify rollback reference
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'rollback.zip'
+          Invoke-WebRequest 'https://github.com/wends155/syncdir/releases/download/v0.1.14/syncdir-v0.1.14-x86_64-windows.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'f7e4545c23a3218681b4c4d291775a084de53bdfd2827dbcfdd96b82381284d5') {
+            throw 'Unexpected v0.1.14 archive digest'
+          }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP/rollback"
+          Write-Host "Interactive session $([Environment]::UserInteractive), Explorer count $(@(Get-Process explorer -ErrorAction SilentlyContinue).Count)"
+      - name: Collect test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
