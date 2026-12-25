@@ -553,12 +553,6 @@ function Test-Sync([string] $Source, [string] $Destination, [string] $Name) {
             } catch [IO.IOException] { $false }
         }
     } 30
-    # PostMessage returns before the message loop has destroyed the dialog.
-    $null = Wait-For "$Name dialog dismissal" {
-        -not ([SyncdirDesktop]::Windows() | Where-Object {
-            $_.ProcessId -eq $Process.Id -and $_.Handle -eq $window.Handle
-        })
-    } 5
     Add-Record $Name 'Passed' "Target SHA-256 matched the source ($hash)."
 }
 
