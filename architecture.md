@@ -10,13 +10,13 @@ This document outlines the architecture, design patterns, and contracts for the 
 ### Primary Objectives
 * **Bandwidth Optimization**: Minimize network traffic by only writing modified blocks of large files over the local network (SMB).
 * **Zero Admin Requirements**: Run completely within the standard user's Windows login session without needing administrator privileges.
-* **Instant & Reliable Sync**: Provide real-time sync for active folders while fallback scans guarantee eventually consistent file states.
+* **Instant & Reliable Sync**: Provide real-time sync for active folders and use fallback scans to reconcile missed events.
 * **Sleek UX**: Run silently in the background with a clean Windows system tray interface and dynamic status reporting.
 
 ### Key Features
-* **In-Place Block-Level Delta Sync**: Divide files >10MB into 1MB chunks and calculate cryptographic hashes (Blake3). Rewrite only modified blocks directly in the target destination files using random-access writes.
-* **Local Signature Caches**: Maintain isolated local SQLite databases of block hashes for each destination. This prevents downloading or reading destination files over network CIFS/SMB shares to verify differences.
-* **Real-time File Watching**: Use a central Windows directory notification hook via `ReadDirectoryChangesW` (debounced by 3 seconds) that broadcasts events to independent destination workers.
+* By default files of at least 10 MiB use 1 MiB blocks. A trusted target permits selective writes. Otherwise the engine rewrites the entire file.
+* Each destination has its own SQLite cache. It avoids reading unchanged blocks during ordinary sync. Verification scans intentionally read both copies.
+* A watcher forwards events through a broadcaster to independent workers. Each worker debounces changes for three seconds by default.
 * **Deletion archive** — With deletion propagation enabled, syncdir moves deleted target entries into `.syncdir_archive`. Normal overwrites do not retain previous versions.
 * **Startup Target Telemetry & Diagnostic Logging**: On launch, `syncdir` queries Windows Registry (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`) for OS version/edition, build number, arch, hostname, username, and app version (`SystemDiagnosticInfo::collect()`). It tests reachability (`dest.exists()`) for each resolved target and logs `INFO` (online) or `WARN` (unreachable).
 * **System Tray Menu**: Right-click menu displaying status details for each configured destination, with options to "Open Config", "Reload Config" (validates configuration, returns `TrayExitReason::Restart` to `main()`, unregisters tray icon, and re-launches process), "View Logs", "Sync Now", "Start on System Startup" (registry auto-start toggle), "About" (version & copyright modal), and "Exit".
@@ -182,7 +182,7 @@ syncdir/
 * **Causal Error Chains**: `SyncError` variants (`Db`, `Config`, `LockPoison`, `Watcher`, `Tray`, `Registry`) preserve causal error sources via `(String, #[source] Option<Box<dyn std::error::Error + Send + Sync>>)`. Dual constructors (`name` and `name_with_source`) exist for all multi-parameter variants.
 * **Write Verification Failure Differentiation**: `SyncError::WriteVerificationFailed { path: PathBuf }` explicitly distinguishes data integrity verification mismatches from fatal syntax/configuration errors, allowing the worker loop to schedule exponential backoff retries rather than evicting files permanently.
 * **Lock Poisoning Generalization**: `SyncError::LockPoison` represents general mutex poisoning across all modules rather than being coupled to database locks.
-* **Startup Registry Error Handling**: Operations discriminate `std::io::ErrorKind::NotFound` from unexpected errors (e.g., access denied), preserving typed Win32 error causality.
+* The tray delegates startup changes to its action handler, which uses the configured registry backend.
 * **Prevention Linting**: An ast-grep rule (`error-stringification-in-map-err`) enforces that errors inside `.map_err()` closures use `_with_source` constructors rather than lossy stringification.
 * **Network Disconnect Classification**: `SyncError::is_network_offline()` inspects `std::io::Error::raw_os_error()` for Win32 SMB disconnect codes (53 `ERROR_BAD_NETPATH`, 59 `ERROR_UNEXP_NET_ERR`, 64 `ERROR_NETNAME_DELETED`, 67 `ERROR_BAD_NET_NAME`).
 * **Panic-Free Architecture**: Production code contains zero `.unwrap()` or `.expect()` calls. Worker threads return `Result<JoinHandle<()>, SyncError>` and worker execution loops handle errors gracefully with retry queues.
@@ -211,7 +211,7 @@ syncdir/
 * **Property-Based Tests**: `tests/property_tests.rs` using `proptest` (v1) for invariant validation (block boundary division, TOML round-tripping, `is_metadata_up_to_date_raw` timestamp delta evaluation across ±10000ms, `DirtyBlockRange` chunk coalescing, path traversal safety wired directly to `is_safe_relative_path`, sync idempotency, and delta sync single-block isolation).
 * **Assertions & Structural Diffing**: `pretty_assertions` (v1) for colorized diff output on test failure assertions across all test modules.
 * **Shared Test Fixtures**: `Config::test_default()` helper for consistent test configuration across unit and integration tests.
-* **Comprehensive In-Memory Mocks**: Four isolated mock implementations providing 100% test isolation:
+* **Comprehensive In-Memory Mocks**: Four isolated mock implementations for isolated tests:
   * `MockHashStore` (`src/db.rs`): In-memory signature store without SQLite I/O.
   * `MockStartupRegistry` (`src/startup.rs`): In-memory registry backend without HKCU mutation.
   * `MockNetworkResolver` (`src/net.rs`): In-memory drive/UNC translator and SMB failure simulator.
@@ -258,38 +258,87 @@ graph TD
     startup --> error
 ```
 
-### Data Flow Diagram (Sync Action)
+### Changes, scans and archive cleanup
+
+```mermaid
+flowchart TD
+    Event[Watcher event] --> Fan[Broadcast to target workers] --> Queue[Debounce per target]
+    Queue -->|file change| Check
+    Scan[Scan source tree] --> Check{Tracked target size and time match?}
+    Check -->|No| Rewrite[Copy all source bytes]
+    Check -->|Yes| Verify{Verification scan?}
+    Verify -->|Yes| Compare{Bytes match?}
+    Compare -->|No| Rewrite
+    Compare -->|Yes| Source
+    Verify -->|No| Source{Source snapshot unchanged?}
+    Source -->|Yes| Skip[Skip write]
+    Source -->|No| Update[Stage small file or compare large blocks]
+    Queue -->|delete| Policy
+    Scan -->|eligible missing entries after complete scan| Policy{Propagate deletions?}
+    Policy -->|Yes| Archive[Rename under archive root]
+    Policy -->|No| Keep[Keep target]
+    Cleanup[Periodic or post-scan pruning] --> Age[Remove expired entries] --> Capacity[Evict oldest eligible files above cap]
+```
+
+The engine checks the target against the **previous** record. A source edit can therefore reuse unchanged target blocks. The two-second tolerance applies only to destination time. A verification pass reads matching candidates before trusting them. Unknown or future archive times count toward the 10 GiB cap but are protected from pruning. The 30-day age limit does not guarantee 30 days of retention.
+
+### Startup, recovery and shutdown
+
 ```mermaid
 sequenceDiagram
-    participant OS as Windows OS (notify)
-    participant Mon as DirectoryWatcher Thread
-    participant Workers as Sync Worker Threads (per dest)
-    participant DB as SQLite Cache (per dest)
-    participant FS as Destination Folders
-    
-    OS->>Mon: File modified event
-    Note over Mon: Debounce 3s
-    Mon->>Workers: Broadcast SyncCommand::Sync(path)
-    loop for each Sync Worker Thread
-        Workers->>DB: get_file_signatures(relative_path)
-        DB-->>Workers: Block hash signature array
-        Note over Workers: Hash file in 1MB blocks (Blake3)
-        Note over Workers: Calculate delta block differences
-        Workers->>FS: Open target file (read-write)
-        loop for each changed block
-            Workers->>FS: Seek to offset & overwrite block bytes
-        end
-        Workers->>FS: Update Last-Modified metadata
-        Workers->>DB: update_file_signatures(relative_path, new_hashes)
+    participant D as Daemon
+    participant W as Watcher
+    participant B as Broadcaster
+    participant T as Target worker
+    D->>T: Start one worker per destination
+    D->>W: Start watcher coordinator
+    D->>B: Start event distribution
+    W->>B: Relative path event
+    B->>T: Queue change
+    opt Target unreachable
+        T->>T: Suspend draining and check reachability
+        T->>T: Reconcile after reconnect when source is online
+    end
+    opt Verification due and both sides online
+        T->>T: Compare contents and repair
+        T->>T: Use normal interval on success or retry delay on failure
+    end
+    D->>T: Signal cancellation
+    D->>W: Join watcher
+    D->>B: Join broadcaster
+    D->>T: Join workers
+```
+
+Cancellation is cooperative. A blocking filesystem call can delay shutdown. A later scan reconciles work left in a queue.
+
+### Large-file recovery boundary
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant C as Target cache
+    participant F as Destination
+    opt Trusted snapshot
+        W->>C: Read previous hashes
+    end
+    W->>C: Invalidate record before writing
+    W->>F: Write dirty ranges in place
+    alt Interrupted before publication
+        Note over C,F: Destination may contain mixed bytes
+        W->>F: Rebuild on next successful sync
+    else Stream and configured checks succeed
+        W->>C: Publish record and hashes together
     end
 ```
+
+A scan may batch publication for up to 500 records. SQLite transactions cannot undo filesystem writes. Small files instead use a temporary sibling and rename it after checks.
 
 ## 14. Known Constraints & Technical Debt
 * **Network Latency & Disconnect Resiliency**: If the network connection to a destination mapped share drops, `syncdir` records the failure for that specific target worker, falls back to the resolved UNC path via `NetworkResolver`, skips sync for the file, and retries with exponential backoff or during the next periodic scan when the share becomes reachable.
 * **Local DB Location**: Stored in `%APPDATA%\syncdir\sigcache_<hash>.db` (where `<hash>` is the Blake3 hash of the destination directory path). If deleted, it will rebuild automatically during the next full scan by hashing the source directory.
 * **UNC Path TOML Escaping Gotcha**: In standard TOML, double-quoted strings (`"\\172.16.0.60\share"`) unescape `\\` to a single backslash (`\172.16...`). `syncdir` works around this by pre-processing TOML strings to convert `\\` to `\\\\` before parsing, defensively auto-correcting single-leading-backslash UNC paths (`\172...` -> `\\172...`), and recommending single-quoted literal strings (`'\\172.16.0.60\share'`) or forward slashes (`"//172.16.0.60/share"`).
-* **Startup Registry Decoupling**: Fully resolved via DIP refactoring (`run_tray<H, R>` receives registry backend implementation by value, decoupling UI from static Win32 registry calls).
-* **Database Version 4 & Schema Optimization**: With `db_version` bumped to `"4"`, SQLite PRAGMAs enable WAL mode, foreign keys, normal synchronization, composite indexing on `block_hashes(file_id, block_index)`, exact prefix matching `substr(relative_path, 1, length(?1) + 1) = ?1 || '/'`, and `RETURNING id` UPSERTs. Old caches from previous schema versions are automatically invalidated and rebuilt on startup.
+* The tray delegates startup changes to its action handler, which uses the configured registry backend.
+* The active cache format is version 5. See the migration rules below.
 * **Intermediate Ancestor Junction Protection**: Windows directory junctions and symlinks are actively audited via `verify_destination_not_reparse` along every ancestor component between the destination root and the target file, guarding against junction traversal attacks.
 
 ## 15. Data Model
@@ -302,7 +351,7 @@ sequenceDiagram
 | `id` | INTEGER | PK, AUTOINCREMENT | File record ID |
 | `relative_path` | TEXT | NOT NULL, UNIQUE | Relative file path from source root |
 | `file_size` | INTEGER | NOT NULL | Last known size of the file |
-| `last_modified` | INTEGER | NOT NULL | Last modified Unix timestamp |
+| `last_modified` | INTEGER | NOT NULL | Source modification time in Unix milliseconds |
 | | | | |
 | **Table: block_hashes** | | | |
 | `id` | INTEGER | PK, AUTOINCREMENT | Block record ID |
@@ -315,6 +364,10 @@ sequenceDiagram
 
 ```mermaid
 erDiagram
+    db_metadata {
+        text key PK
+        text value
+    }
     file_metadata ||--o{ block_hashes : "has blocks"
     file_metadata {
         integer id PK
@@ -331,10 +384,10 @@ erDiagram
 ```
 
 ### Migration Strategy
-Migrations are managed in `src/db.rs` programmatically. At startup, `db` runs a `CREATE TABLE IF NOT EXISTS` statement for both tables and creates the composite index to guarantee schema availability. Metadata table checks enforce `db_version` compatibility.
+At startup, `SqliteHashStore::enforce_metadata` checks `db_metadata` for the format version, block size and threshold. A mismatch or partial metadata causes the file and block tables to be recreated. The absence of all three keys is treated as a fresh store. Rebuilding signatures requires source reads and may trigger full copies.
 
 ## 16. Environment Configuration
-No external APIs or environment variables are required. Configuration is loaded entirely from `%APPDATA%\syncdir\config.toml` containing:
+See the [configuration reference](README.md#configuration-reference) for TOML keys. Workers read `SYNCDIR_VERIFY_SECONDS` at startup. The logging filter reads `RUST_LOG` and defaults to info.
 
 ```toml
 source_dir = "C:/Users/username/Documents"

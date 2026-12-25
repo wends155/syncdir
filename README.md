@@ -7,27 +7,23 @@
 `syncdir` is a lightweight, low-footprint Windows background utility that mirrors a local source folder to one or more target destination directories (such as local folders or mapped network shares) in real-time. It operates within the user login session to inherit appropriate permissions for accessing network drives.
 
 To minimize network bandwidth and disk IO, `syncdir` uses a signature-based block-level delta synchronization mechanism:
-- Files smaller than 10MB are fully overwritten on change.
-- Files 10MB or larger are segmented into 1MB blocks. When the destination still matches its cached snapshot, syncdir writes only changed blocks. Otherwise it rebuilds the file from the source.
+- Files smaller than 10 MiB are fully overwritten on change.
+- Files 10 MiB or larger are segmented into 1 MiB blocks. When the destination still matches its cached snapshot, syncdir writes only changed blocks. Otherwise it rebuilds the file from the source.
 
-## Installation
+## Install on Windows x64
 
-To build `syncdir` from source, ensure you have Rust installed (v1.93.1+ or stable toolchain).
+1. Download the ZIP and its matching `.sha256` file from the [latest release](https://github.com/wends155/syncdir/releases/latest). Put both in the same folder.
+2. In PowerShell, run the following from that folder. Adjust the version for a different release.
 
 ```powershell
-# Clone the repository
-git clone https://github.com/wends155/syncdir.git
-cd syncdir
-
-# Build the release binary
-cargo build --release
-
-# Alternatively, run full quality pipeline and package release ZIP:
-.\scripts\check-quality.ps1
-.\scripts\build-release.ps1
+$zip = 'syncdir-v0.1.14-x86_64-windows.zip'
+$expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+Expand-Archive $zip -DestinationPath .\syncdir-0.1.14
 ```
 
-The compiled binary will be located at `target/release/syncdir.exe` (or in `dist/` when using `scripts/build-release.ps1`).
+3. Exit any running instance. Start `syncdir.exe` from the extracted folder under the account that can access all shares. When upgrading, review your existing configuration first. Syncing can overwrite target edits.
+4. For a first test, use two separate, disposable directories. Add a file to the source, choose **Sync Now**, and compare both copies with `Get-FileHash`. Check `%APPDATA%\syncdir\logs` for errors. Logs rotate daily with up to seven files.
 
 ## Usage / Quick Start
 
@@ -38,7 +34,7 @@ On first launch, syncdir creates `%APPDATA%\syncdir\config.toml` and exits. Edit
 `config.toml` structure and defaults:
 ```toml
 # Source directory to sync
-source_dir = "C:/Users/WSALIGAN/source_folder"
+source_dir = "C:/Users/Example/source_folder"
 
 # Primary destination directory
 dest_dir = "Z:/dest_folder"
@@ -54,37 +50,48 @@ debounce_seconds = 3
 
 # Directory presence check retry/polling interval in seconds (default: 10)
 retry_interval_seconds = 10
- 
+
 # Whether to propagate file deletions from source to destination
 propagate_deletions = true
 
-# Minimum file size to trigger block-level delta sync (default: 10MB)
+# Minimum file size to trigger block-level delta sync (default: 10 MiB)
 block_sync_threshold_bytes = 10485760
 
-# Size of segments for delta sync (default: 1MB)
+# Size of segments for delta sync (default: 1 MiB)
 block_size_bytes = 1048576
 
 # Verify written blocks by reading back and comparing Blake3 signatures
 verify_writes = true
 ```
 
-### Windows & Network Share (UNC) Path Formatting Gotchas
+### Configuration reference
 
-When configuring Windows paths in `config.toml`, choose one of the three supported path styles:
+The values below are from the generated template. Keep all required fields when writing TOML manually. After editing, use **Reload Config** and check the logs.
 
-| Style | Example in `config.toml` | Notes |
-|:---|:---|:---|
-| **Forward Slashes (Recommended)** | `source_dir = "C:/Users/WSALIGAN/source"` | 🟢 Cleanest in TOML double-quoted strings. `syncdir` automatically normalizes `/` to `\` at runtime. |
-| **Single-Quoted Literal** | `source_dir = 'C:\Users\WSALIGAN\source'` | 🟢 Preserves standard Windows backslashes without escaping. Single quotes tell TOML to treat `\` literally. |
-| **Double-Escaped** | `source_dir = "C:\\Users\\WSALIGAN\\source"` | 🟡 Standard double-quoted TOML, requiring double backslashes `\\`. |
+| Key | Template | Rules |
+|---|---|---|
+| `source_dir` | Placeholder | Required absolute folder. An unavailable source can start offline. |
+| `dest_dir`, `dest_dirs` | One placeholder | Supply a single path, an array, or both. At least one destination is required. Keep all roots separate and non-nested. |
+| `debounce_seconds` | 3 | Positive integer seconds to wait after changes. |
+| `retry_interval_seconds` | 10 | Optional positive integer seconds for reachability checks and failed verification scans. |
+| `propagate_deletions` | true | Required boolean. False leaves deleted source files at the target. |
+| `block_sync_threshold_bytes` | 10485760 | Required integer at least as large as a block. Equality with the threshold selects delta sync. |
+| `block_size_bytes` | 1048576 | Required integer from 1 to 67108864 bytes. Changing either block setting invalidates cached signatures. |
+| `verify_writes` | true | Required boolean. True selects full readback and false disables it unless overridden. |
+| `verification_mode` | Omitted | Optional string overriding `verify_writes`. See below. |
 
-1. **UNC Network Paths (`\\server\share` or `\\172.16.0.60\share`)**:
-   - In TOML, double-quoted strings (`"..."`) interpret `\` as an escape character. Writing `"\\172.16.0.60\share"` in double quotes causes TOML to unescape `\\` to a single `\`.
-   - **Recommended**: Use single-quoted literal strings (`'\\172.16.0.60\share'`) or forward slashes (`"//172.16.0.60/share"`) in `config.toml` to avoid escaping issues entirely.
-   - **Automatic Safeguard**: `syncdir` automatically pre-processes configuration files to escape double backslashes in quoted TOML strings and defensively normalizes single-leading-backslash UNC paths (`\172.16...` -> `\\172.16...`) at runtime.
+Use `"C:/Data"` or a literal string such as `'C:\Data'`. For a UNC share use `'\\server\share\mirror'`. A mapped drive must be visible in the session running syncdir.
 
-2. **Absolute Path Requirement**:
-   - All source and destination paths must be absolute (starting with a drive letter like `C:\`, `Z:\`, `X:\` or a UNC network prefix `\\`). Relative paths (e.g. `backup/folder`) are rejected during startup validation.
+### What gets checked
+
+| Mode | Staged small file | In-place large file |
+|---|---|---|
+| `disabled` | No optional readback | No optional readback |
+| `metadata_and_flush` | Check length and flush | Flush and check length |
+| `sampled` | Read back the full staged copy | Read up to four modified blocks |
+| `full` | Read back the full staged copy | Read every modified block |
+
+**Sync Now** performs ordinary reconciliation. Even full write verification skips blocks that were never rewritten. Use [content verification](#detecting-and-repairing-destination-drift) if you suspect damage to existing bytes.
 
 ### CLI Options
 
@@ -95,17 +102,11 @@ When configuring Windows paths in `config.toml`, choose one of the three support
 - `syncdir --unregister-startup`: Removes `syncdir` from the Windows Startup Registry.
 - `syncdir --autostart`: Starts the background sync daemon (invoked automatically by Windows on startup).
 
-## Features / Feature Flags
+## Operational limits
 
-- **Multiple Destinations**: Broadcasts filesystem change events from a single source folder to multiple independent target directories, running concurrent isolated sync processes.
-- **Block-level Delta Synchronization**: Only transfers modified 1MB blocks of files $\ge$ 10MB using contiguous dirty block coalescing.
-- **Small File Fast-Path**: Files < 10MB bypass block hashing and synchronize via efficient whole-file copy.
-- **Write verification** checks newly written data according to the configured mode. Only a content verification scan compares previously skipped files.
-- **Timestamp Alignment**: Automatically syncs destination file timestamps to match the source file, allowing fast-path comparison.
-- **Real-Time Fs Watcher**: Uses Windows directory notification hooks (`notify` crate) with a configurable debounce filter.
-- **Automatic Deletion Archiving**: Moves deleted target files to a timestamped folder (`.syncdir_archive`) on the destination share instead of deleting them permanently.
-- **Resilient Windows Networking**: Bidirectional UNC $\longleftrightarrow$ mapped drive translation and automatic SMB session authentication.
-- **Registry Integration**: Directly toggle auto-launch at system startup via the checkable system tray menu.
+- Keep independent backups. Deletion archiving does not preserve previous versions of overwritten files.
+- Avoid a top-level `.syncdir_archive` in the source. It can collide with cleanup on the destination.
+- A normal scan can skip inaccessible subfolders and still report success. Review warnings before relying on the result. Incomplete enumeration suppresses the scan's deletion pass.
 
 ## API Surface
 
@@ -114,25 +115,17 @@ For integration details, refer to the library crate modules:
 - `syncdir::daemon`: `SyncDaemon` orchestrator, background thread management, and `DaemonTrayHandler`.
 - `syncdir::db`: Local SQLite signature caching database, `HashStore` trait, and `StoreConfig`.
 - `syncdir::error`: Structured error types and causal error chaining with `SyncError`.
-- `syncdir::monitor`: Filesystem event debouncer and monitoring worker (`DirectoryWatcher`).
+- `syncdir::monitor`: Filesystem event watcher (`DirectoryWatcher`).
 - `syncdir::net`: Win32 UNC and SMB connection resolution (`try_resolve_alternate_path`).
 - `syncdir::startup`: Platform-specific Startup Registry configuration (`StartupRegistry`).
 - `syncdir::sync`: Delta synchronization engine, `DirtyBlockRange` batching, and worker routines.
 - `syncdir::tray`: Tray-icon menus, tooltip state machine (`TrayState`), and event loops.
 
-## Architecture
-
-Refer to [architecture.md](architecture.md) for detailed descriptions of the design patterns, databases, concurrency loops, and toolchains.
-
-## License
-
-This project is licensed under the MIT License.
-
-### Archive retention
+## Archive retention
 
 The first component under `.syncdir_archive` records the time of deletion in epoch milliseconds and a four-digit nonce. Cleanup uses that time for nested files too. Files expire after 30 days. Above 10 GiB, cleanup can remove younger entries, oldest first. Unknown or future timestamps count toward the limit but are preserved with a warning. Review those entries manually if the archive stays over capacity.
 
-### Detecting and repairing destination drift
+## Detecting and repairing destination drift
 
 Ordinary scans check the source against its recorded size and timestamp. They also check the target size and allow up to two seconds of target timestamp rounding for SMB. If the destination was shortened, extended or visibly changed, run **Sync Now** to repair it. Large-file updates invalidate the stored snapshot before writing. If interrupted, the next sync rebuilds the file. A partial file can remain visible until that repair finishes.
 
@@ -146,3 +139,7 @@ $env:SYNCDIR_VERIFY_SECONDS = "86400"
 Each target worker runs a verification scan when both sides are online, then waits the configured interval after success. Incomplete scans retry after the configured retry interval. Leave the variable unset or set it to zero before launch to disable scheduling. The default is off.
 
 A verification scan performs normal reconciliation, including configured deletion archiving, and compares bytes before trusting cached files. It repairs differences from the source. Expect reads of both copies of unchanged files and extra network traffic on SMB. Schedule accordingly. Library callers can request one pass with `SyncEngine::run_verification_scan` on a local engine and a cancellation flag.
+
+## Further reading
+
+[Architecture](architecture.md) · [Behavioral specification](spec.md) · [Release history](CHANGELOG.md) · [MIT license](LICENSE)

@@ -1,12 +1,12 @@
 # Behavioral Specification: syncdir
  
-> Last verified against: 57e1de8
+> Behavior baseline: [v0.1.14](https://github.com/wends155/syncdir/tree/v0.1.14)
  
 | Field | Value |
 |-------|-------|
 | **Project** | syncdir |
 | **Version** | 0.1.14 |
-| **Last Updated** | 2026-09-10 |
+| **Last Updated** | 2026-12-25 |
 
 ---
 
@@ -186,7 +186,7 @@ THEN `RETURNING id` provides the row ID directly without an extra `SELECT id` qu
 | `SyncEngine::delete_file` | `(&self, path: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io` |
 | `SyncEngine::delete_file_from_dest` | `(&self, path: &Path, dest_dir: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io` |
 | `SyncEngine::prune_archive` | `(&self, dest_dir: &Path) -> Result<(), SyncError>` | `()` | `SyncError::Io` |
-| `SyncEngine::run_full_scan` | `(&self) -> Result<ScanOutcome, SyncError>` | `ScanOutcome` | `SyncError::Io`, `SyncError::Db` |
+| `SyncEngine::run_full_scan` | `(&self, dest_dir: &Path) -> Result<ScanOutcome, SyncError>` | `ScanOutcome` | `SyncError::Io`, `SyncError::Db` |
 | `start_sync_worker` | `<E: SyncEngine + 'static>(context: SyncWorkerContext<E>) -> Result<JoinHandle<()>, SyncError>` | `Result<JoinHandle<()>, SyncError>` | `SyncError::Io` (thread spawn failure) |
 | `LocalSyncEngine::new` | `(db: S, config: impl Into<TargetSyncConfig>) -> Self` | `LocalSyncEngine<S>` | — |
 | `LocalSyncEngine::acquire_dirty_range_lease` | `(&self) -> DirtyRangeLease<'_>` | `DirtyRangeLease<'_>` | — (reusable scratch buffer lease for zero-lock streaming) |
@@ -208,8 +208,8 @@ THEN `RETURNING id` provides the row ID directly without an extra `SELECT id` qu
 #### Behavioral Scenarios
  
 [HAPPY] Single-pass streaming delta sync with contiguous block coalescing
-GIVEN a source file $\ge$ 10MB where blocks 2 and 3 were modified
-AND the destination file exists
+GIVEN a source file $\ge$ 10 MiB where blocks 2 and 3 were modified
+AND the destination matches its previous record and uses default block settings
 WHEN `sync_file` is called
 THEN the file is read in a single streaming pass
 AND modified blocks 2 and 3 are coalesced into a single contiguous `DirtyBlockRange` write (2MB seek and 2MB write)
@@ -220,11 +220,11 @@ GIVEN a file whose write verification fails (`SyncError::WriteVerificationFailed
 WHEN the sync worker processes the error
 THEN the file is retained in `DebounceQueue`
 AND scheduled for retry with exponential backoff delay (capped at 300s)
-AND not permanently evicted from the sync queue
+AND after ten unsuccessful retries the worker stops retrying that event and notifies the observer if configured
 
 [HAPPY] Streamed 64KB small-file write verification
-GIVEN a small file (< 10MB) synchronized with `verify_writes = true`
-WHEN `verify_small_file_write` executes
+GIVEN a small file (< 10 MiB) synchronized with `verify_writes = true`
+WHEN `sync_small_file_core` reads the staged copy before renaming it
 THEN the file is streamed in 64KB stack chunks into a Blake3 hasher without allocating a full-file heap buffer
 
 [HAPPY] Ancestor directory reparse point traversal protection
@@ -398,7 +398,7 @@ THEN operations are executed against the active resolved UNC share path
  
 ### Config
 Represents the runtime parameters loaded from `config.toml`. Fields are private and accessed via getters.
-- `source_dir`: PathBuf (validated to exist and be a directory)
+- `source_dir`: absolute path (a missing source may start offline)
 - `dest_dir`: Option<PathBuf> (optional primary destination directory)
 - `dest_dirs`: Option<Vec<PathBuf>> (optional additional destination directories)
 - `debounce_seconds`: u64 (must be > 0)
@@ -407,6 +407,7 @@ Represents the runtime parameters loaded from `config.toml`. Fields are private 
 - `block_sync_threshold_bytes`: u64
 - `block_size_bytes`: u64
 - `verify_writes`: bool
+- `verification_mode`: optional strategy overriding the legacy boolean
 
 ### TargetSyncConfig
 Isolated target sync configuration for an individual worker with private fields and public getters.
@@ -415,6 +416,7 @@ Isolated target sync configuration for an individual worker with private fields 
 - `block_size_bytes`: u64
 - `block_sync_threshold_bytes`: u64
 - `verify_writes`: bool
+- `verification_mode`: resolved strategy
 - `debounce_seconds`: u64
 - `retry_interval_seconds`: u64
 - `propagate_deletions`: bool
@@ -512,6 +514,24 @@ Commands passed to the worker channel.
 
 ---
  
+## Recovery acceptance criteria
+
+The following cases describe [the local engine](src/sync/engine.rs). An ordinary full scan and a verification pass both reconcile files and can archive deletions. A successful scan count includes files skipped as current.
+
+| Given | When | Expected result | Evidence |
+|---|---|---|---|
+| The source is unchanged and the target is missing, shorter, longer or visibly newer | Sync the path or run a full scan | Restore the source bytes | `repair_visible_drift_in_direct_and_full_scans` |
+| A large target is truncated | Sync without changing the source time | Reconstruct missing blocks | `test_sync_file_truncated_dest_recovers_missing_blocks` |
+| A tracked target has wrong bytes, matching size and time within two seconds | Run an ordinary scan | The change can remain undetected | `test_smb_timestamp_tolerance_fast_path` covers the metadata rule |
+| The same drift affects small and large files | Run a verification scan | Restore both files. A pre-cancelled pass returns `Cancelled` | `verification_repairs_preserved_timestamps` |
+| Publication is interrupted after a delta write | Reopen SQLite and sync again | Rebuild using source bytes and publish fresh hashes | `delta_drift_and_interrupted_publication` |
+| Cache invalidation fails for one target | Attempt the write | Preserve both previous copies and retry independently | `failed_invalidation_leaves_both_targets_intact` |
+| A newly archived file has an old creation date | Prune below capacity | Keep the file | `test_deletion_archive` on Windows |
+| Files reach exactly 30 days, exceed that age or exceed capacity | Prune the archive | Expire only older entries by age, then evict oldest eligible entries until within budget if possible | `retention_uses_first_component_and_protects_unknown_entries` |
+| Enumeration skips a denied directory | Finish a scan | Suppress deletion propagation. Verification reports failure. An ordinary scan may report success | `test_scan_dir_permission_denied_marks_incomplete` covers enumeration only. End-to-end status coverage remains open |
+| A source folder is named `.syncdir_archive` | Sync to a target using deletion archiving | Content shares the cleanup namespace. Avoid this name | Known limitation, no isolation guarantee |
+| A real SMB share disconnects mid-write | Reconnect and reconcile | Compare source and repaired target bytes on a disposable share | Live SMB validation pending |
+
 ## State Machines
  
 ### File Synchronization State
@@ -521,7 +541,7 @@ stateDiagram-v2
     [*] --> Untracked : Discovery scan
     Untracked --> InSync : Sync completes (full write)
     InSync --> OutOfSync : File modification detected
-    OutOfSync --> InSync : Sync completes (delta write)
+    OutOfSync --> InSync : Repair completes
     OutOfSync --> OutOfSync : WriteVerificationFailed (Exponential Backoff Retry)
     InSync --> Archived : Source file deleted & propagate_deletions=true
     OutOfSync --> Archived : Source file deleted & propagate_deletions=true
@@ -568,10 +588,10 @@ If no options are specified, the daemon starts the background sync. It defaults 
 ## Integration Points
 
 ### 1. SQLite Database (`sigcache_<hash>.db`)
-Isolated local SQLite caches storing block hashes and file metadata per target destination. Validates configuration parameters `block_size_bytes` and `block_sync_threshold_bytes` to prevent database configuration drift. Uses SQLite WAL mode, `PRAGMA foreign_keys = ON`, exact prefix matching `substr(...) = ?1 || '/'`, and `RETURNING id` UPSERTs.
+Isolated local SQLite caches storing block hashes and file metadata per target destination. Validates configuration parameters `block_size_bytes` and `block_sync_threshold_bytes` to prevent database configuration drift. Uses SQLite WAL mode, `PRAGMA foreign_keys = ON`, indexed prefix ranges for directory deletion, and `RETURNING id` UPSERTs.
 
 ### 2. Filesystem / Network Shares
-Local network shares mounted as folder paths or UNC network shares. Delta synchronization reads 1MB block chunks, compares Blake3 hashes, coalesces contiguous writes into `DirtyBlockRange` batches, and writes verified offsets.
+Local network shares mounted as folder paths or UNC network shares. Delta synchronization reads 1 MiB block chunks, compares Blake3 hashes, coalesces contiguous writes into `DirtyBlockRange` batches, and writes verified offsets.
 
 ### 3. Windows Win32 API Networking (`mpr.lib`)
 Integrates `NetworkResolver` trait with `Win32NetworkResolver` invoking `WNetGetConnectionW` and `WNetAddConnection2W` to resolve mapped network drives to UNC paths and automatically establish authenticated SMB sessions using Windows Credential Manager.
