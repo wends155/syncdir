@@ -2,6 +2,7 @@
 //!
 //! Provides the `HashStore` trait and its `SqliteHashStore` implementation.
 //! Enforces foreign key cascades and validates configuration consistency.
+//! Each target has its own store. A transaction publishes a file record and its block hashes together. Filesystem writes occur outside that transaction.
 
 use crate::config::Config;
 use crate::error::SyncError;
@@ -120,7 +121,7 @@ impl TryFrom<&Config> for StoreConfig {
 impl TryFrom<&crate::config::TargetSyncConfig> for StoreConfig {
     type Error = SyncError;
 
-    /// Fallible conversion from [`TargetSyncConfig`].
+    /// Fallible conversion from [`TargetSyncConfig`](crate::config::TargetSyncConfig).
     ///
     /// Returns [`SyncError::Validation`] if `block_size_bytes` is zero.
     fn try_from(cfg: &crate::config::TargetSyncConfig) -> Result<Self, Self::Error> {

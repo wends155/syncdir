@@ -1,3 +1,7 @@
+//! Large files are edited in place. Only a matching destination snapshot
+//! permits block reuse. Invalidation must precede the first write because
+//! a crash can expose mixed content before the next database batch commits.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;

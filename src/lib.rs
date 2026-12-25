@@ -6,6 +6,14 @@
 //! or mapped SMB network shares) in real-time. It operates within the user login session to inherit
 //! appropriate user permissions for accessing network drives.
 //!
+//! ## Recovery model
+//!
+//! The size thresholds below are configurable defaults. Small files are staged
+//! before replacement. Large writes may be visible until a later sync repairs
+//! an interruption. A matching size and timestamp can conceal changed bytes.
+//! Use [`sync::SyncEngine::run_verification_scan`] to compare cached files,
+//! or set `SYNCDIR_VERIFY_SECONDS` before launching the daemon.
+//!
 //! ## Overview
 //!
 //! - **Delta Synchronization**: Files $\ge$ 10MB are segmented into 1MB blocks and synchronized in-place
@@ -45,7 +53,7 @@
 //!     let app_dir = Path::new("C:\\ProgramData\\syncdir");
 //!     let daemon = SyncDaemon::start(config, app_dir, None)?;
 //!
-//!     // Keep running until shutdown signal
+//!     // A long-running host waits for its shutdown signal here.
 //!     daemon.shutdown();
 //!     Ok(())
 //! }

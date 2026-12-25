@@ -1,3 +1,7 @@
+//! Reconcile a source tree with one target. Incomplete enumeration suppresses
+//! deletion propagation. Verification scans also report that incompleteness
+//! as a failure. Ordinary scan success alone cannot prove full coverage.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

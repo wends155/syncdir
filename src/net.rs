@@ -2,6 +2,7 @@
 //!
 //! Provides utilities for querying mapped drive UNC targets, establishing SMB sessions,
 //! and resolving alternate network paths.
+//! Drive mappings belong to the current logon session. Resolution alone does not establish write access.
 
 use crate::error::SyncError;
 use crate::path_util::normalize_path;

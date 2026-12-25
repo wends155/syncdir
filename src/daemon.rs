@@ -2,6 +2,7 @@
 //!
 //! Owns background daemon lifecycle, worker thread spawning, watcher event loops,
 //! reconnect scan triggers, and RAII shutdown.
+//! Shutdown signals cancellation before joining the watcher, broadcaster and workers in that order. Queued changes may require a later scan.
 
 use crate::config::Config;
 use crate::db::{SqliteHashStore, StoreConfig};

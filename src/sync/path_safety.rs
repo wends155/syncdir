@@ -1,3 +1,7 @@
+//! Validate relative paths and check for reparse points. The directory cache
+//! saves repeated metadata requests for ancestors. File synchronization still
+//! needs fresh leaf metadata to decide whether stored signatures apply.
+
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};

@@ -202,7 +202,44 @@ pub trait SyncEngine: Send + Sync {
         Ok(ScanOutcome::Success { synced: 0 })
     }
 
-    /// Compare destination bytes during a cancellable scan. Custom engines must opt in.
+    /// Reconcile one target and compare bytes before accepting a cache hit.
+    ///
+    /// [`LocalSyncEngine`] may overwrite files and propagate configured deletions.
+    /// Even unchanged files require reads of both copies. Inspect [`ScanOutcome`]
+    /// for partial failures or an unreachable destination.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation is cooperative. Set `cancel` to request [`SyncError::Cancelled`].
+    /// Setup and storage failures can also abort the scan. Custom engines that
+    /// do not implement this method return [`SyncError::Validation`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{fs, sync::atomic::AtomicBool};
+    /// use syncdir::config::{Config, TargetSyncConfig};
+    /// use syncdir::db::{SqliteHashStore, StoreConfig};
+    /// use syncdir::sync::{LocalSyncEngine, ScanOutcome, SyncEngine};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let root = tempfile::tempdir()?;
+    /// let source = root.path().join("source");
+    /// let target = root.path().join("target");
+    /// fs::create_dir(&source)?;
+    /// fs::create_dir(&target)?;
+    /// fs::write(source.join("example.txt"), "original")?;
+    /// let config = Config::builder(source).dest_dir(target.clone()).build();
+    /// config.validate()?;
+    /// let store = SqliteHashStore::new(&root.path().join("cache.db"), StoreConfig::try_from(&config)?)?;
+    /// let engine = LocalSyncEngine::new(store, TargetSyncConfig::try_from_config(&config)?);
+    /// engine.run_full_scan()?;
+    /// let result = engine.run_verification_scan(&target, &AtomicBool::new(false))?;
+    /// assert!(matches!(result, ScanOutcome::Success { .. }));
+    /// assert_eq!(fs::read_to_string(target.join("example.txt"))?, "original");
+    /// # Ok(())
+    /// # }
+    /// ```
     fn run_verification_scan(
         &self,
         _dest_dir: &Path,
@@ -248,7 +285,9 @@ impl FileMetadataSnapshot {
         })
     }
 
-    /// Check if destination metadata matches source snapshot and optional DB record.
+    /// Require the recorded source snapshot and matching destination size.
+    /// Allow two seconds of timestamp rounding on the target for SMB volumes.
+    /// Equal-size edits within that tolerance can escape this check.
     #[must_use]
     pub fn is_up_to_date(
         &self,

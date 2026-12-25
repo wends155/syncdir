@@ -1,7 +1,8 @@
 //! Configuration loading and validation for syncdir.
 //!
-//! Parses `config.toml` and validates that source/destination directories
-//! exist and runtime parameters are sane.
+//! [`Config::load`] parses TOML. Call [`Config::validate`] separately to check
+//! paths and numeric limits. An unavailable source can start in degraded mode.
+//! The daemon reads `SYNCDIR_VERIFY_SECONDS` separately when workers start.
 
 use crate::error::SyncError;
 use crate::path_util::normalize_path;
@@ -956,7 +957,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Validate that configured directories exist and parameters are valid.
+    /// Check path roles, overlap and numeric limits. Missing directories may be offline.
     /// Enforces that source and destination paths are valid drive paths (`C:\`) or UNC network paths (`\\`).
     ///
     /// # Errors

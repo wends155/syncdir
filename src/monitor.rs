@@ -2,6 +2,7 @@
 //!
 //! Uses the `notify` crate (wrapping Windows `ReadDirectoryChangesW`)
 //! to watch the source directory and feed `SyncCommand`s to the sync worker.
+//! The broadcaster forwards events to workers. Each target debounces independently.
 
 use crate::error::SyncError;
 use crate::sync::SyncCommand;

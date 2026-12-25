@@ -1,3 +1,7 @@
+//! Each target has a debounce queue and its own connectivity and retry state.
+//! Optional content scans run on this same thread. A failed pass retries after
+//! the retry interval, while a successful pass starts the longer configured wait.
+
 use crate::config::TargetSyncConfig;
 use crate::error::SyncError;
 use crate::sync::engine::{

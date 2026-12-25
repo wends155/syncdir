@@ -1,3 +1,8 @@
+//! Deletion retention uses the epoch milliseconds in the first archive path component.
+//! A rename can preserve an old creation date. Nested files inherit the archive
+//! time of their parent entry. Unknown and future timestamps count toward the
+//! capacity limit but are ineligible for eviction.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

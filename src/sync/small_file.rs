@@ -1,3 +1,7 @@
+//! Stage a complete copy beside the target and rename after checking it.
+//! Sampled and full verification both read the entire staged small file.
+//! A failed copy leaves the old destination in place before the rename.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
