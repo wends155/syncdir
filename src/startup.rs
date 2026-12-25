@@ -13,6 +13,11 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 /// Manages the Windows Startup Run registry key for syncdir.
 pub struct StartupRegistry;
 
+#[cfg(any(windows, test))]
+fn registry_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" --autostart", exe.to_string_lossy())
+}
+
 #[cfg(windows)]
 impl StartupRegistry {
     /// Registry value format shared by register and is_registered.
@@ -22,7 +27,7 @@ impl StartupRegistry {
             return Ok(val.clone());
         }
         let exe_path = std::env::current_exe().map_err(SyncError::Io)?;
-        let val = format!("\"{}\" --autostart", exe_path.to_string_lossy());
+        let val = registry_command(&exe_path);
         CACHED_VALUE.set(val.clone()).ok();
         Ok(val)
     }
@@ -228,6 +233,15 @@ impl RegistryBackend for StartupRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_command_quotes_path_with_spaces_and_unicode() {
+        let exe = std::path::Path::new(r"C:\Données de test\syncdir.exe");
+        assert_eq!(
+            registry_command(exe),
+            "\"C:\\Données de test\\syncdir.exe\" --autostart"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

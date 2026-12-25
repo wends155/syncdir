@@ -3,17 +3,37 @@
 //! Mirrors a source folder to one or more destination folders using block-level
 //! delta synchronization over the local network.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod launch;
+#[cfg(test)]
+mod launch_tests;
+#[cfg(any(windows, test))]
+mod windows_startup;
+
+use launch::{
+    NoticeKind, StartupNotice, TrayLaunch, classify, dispatch, report_startup, restart, run_cli,
+};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use syncdir::config::Config;
 use syncdir::daemon::{DaemonTrayHandler, SyncDaemon};
 use syncdir::error::SyncError;
+use syncdir::startup::StartupRegistry;
 use syncdir::sync::{ConnectivityState, SyncStatusObserver, WatcherState};
 use syncdir::tray::{DestinationState, TrayEventLoop, TrayExitReason};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{Builder, Rotation};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+#[cfg(windows)]
+use windows_startup::{acquire_single_instance_mutex, notify};
+
+#[cfg(not(windows))]
+fn notify(_kind: NoticeKind, _message: &str) {}
 
 struct WinitStatusObserver {
     proxy: winit::event_loop::EventLoopProxy<syncdir::tray::UserEvent>,
@@ -41,14 +61,7 @@ impl SyncStatusObserver for WinitStatusObserver {
     }
 }
 
-fn try_main(app_dir: PathBuf) -> Result<TrayExitReason, SyncError> {
-    let log_dir = app_dir.join("logs");
-    tracing::info!("Initializing syncdir daemon...");
-
-    // 1. Load or create configuration
-    let config_path = Config::default_config_path()?;
-    if !config_path.exists() {
-        let default_toml = r#"# syncdir Configuration File
+const DEFAULT_CONFIG: &str = r#"# syncdir Configuration File
 
 # The directory to monitor for changes.
 source_dir = "C:\\path\\to\\source"
@@ -81,26 +94,72 @@ verify_writes = true
 # The retry interval in seconds when directories are offline.
 retry_interval_seconds = 10
 "#;
-        fs::write(&config_path, default_toml).map_err(SyncError::Io)?;
-        tracing::warn!(
-            "Configuration file not found. Created default config at: {}",
-            config_path.display()
-        );
-        tracing::warn!(
-            "Please edit the configuration file with valid paths and restart the daemon."
-        );
-        return Ok(TrayExitReason::UserExit);
-    }
 
-    let config = Config::load(&config_path)?;
-    tracing::info!("Loaded configuration from: {}", config_path.display());
+fn load_config(path: &Path) -> Result<Option<Config>, StartupNotice> {
+    let read_error = |error| {
+        StartupNotice::fatal(
+            format!(
+                "Could not read or parse the configuration file at:\n{}\n\nCheck the TOML syntax and file permissions, then start syncdir again.",
+                path.display()
+            ),
+            error,
+        )
+    };
 
-    // Validate the config directories actually exist (or try to create/check them)
-    if let Err(e) = config.validate() {
-        tracing::error!("Configuration validation failed: {e}");
-        return Err(e);
-    }
+    let config = match Config::load(path) {
+        Ok(config) => config,
+        Err(SyncError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut template) => {
+                    template.write_all(DEFAULT_CONFIG.as_bytes()).map_err(|error| {
+                        StartupNotice::fatal(
+                            format!(
+                                "Could not write the configuration template at:\n{}\n\nCheck available disk space and file permissions, then start syncdir again.",
+                                path.display()
+                            ),
+                            error.into(),
+                        )
+                    })?;
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Config::load(path).map_err(read_error)?
+                }
+                Err(error) => {
+                    return Err(StartupNotice::fatal(
+                        format!(
+                            "Could not create the configuration file at:\n{}\n\nCheck file permissions, then start syncdir again.",
+                            path.display()
+                        ),
+                        error.into(),
+                    ));
+                }
+            }
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    config.validate().map_err(|error| {
+        StartupNotice::fatal(
+            format!(
+                "The settings in the configuration file are invalid:\n{}\n\nCheck the source and destination paths and numeric settings, then start syncdir again.",
+                path.display()
+            ),
+            error,
+        )
+    })?;
+    tracing::info!(path = %path.display(), "Loaded configuration");
+    Ok(Some(config))
+}
 
+fn run_daemon(
+    config: Config,
+    config_path: PathBuf,
+    app_dir: &Path,
+) -> Result<TrayExitReason, SyncError> {
     // Initialize winit event loop on main thread before creating threads
     let tray_loop = TrayEventLoop::new()?;
     let event_proxy = tray_loop.create_proxy();
@@ -115,13 +174,13 @@ retry_interval_seconds = 10
         Arc::new(WinitStatusObserver { proxy: event_proxy });
 
     // Start daemon orchestrator
-    let daemon = SyncDaemon::start(config, &app_dir, Some(observer))?;
+    let daemon = SyncDaemon::start(config, app_dir, Some(observer))?;
 
     let handler = Arc::new(DaemonTrayHandler::new(
         config_path,
-        log_dir,
+        app_dir.join("logs"),
         daemon.handle(),
-        syncdir::startup::StartupRegistry,
+        StartupRegistry,
     ));
 
     // Run tray UI (blocks the main thread)
@@ -131,70 +190,6 @@ retry_interval_seconds = 10
     daemon.shutdown();
 
     Ok(exit_reason)
-}
-
-/// RAII guard holding the single-instance Windows mutex handle.
-///
-/// Automatically closes the mutex handle via Win32 `CloseHandle` when dropped.
-#[cfg(target_os = "windows")]
-pub struct SingleInstanceGuard(*mut std::ffi::c_void);
-
-#[cfg(target_os = "windows")]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: CloseHandle is a standard Win32 API function.
-            unsafe {
-                unsafe extern "system" {
-                    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-                }
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub struct SingleInstanceGuard;
-
-/// Acquire a session-local named mutex to enforce single-instance execution.
-///
-/// Returns the mutex guard on success. The guard must be kept alive
-/// for the lifetime of the process — dropping it releases the mutex.
-/// Returns `None` if another instance already holds the mutex.
-#[cfg(target_os = "windows")]
-fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
-    use std::os::windows::ffi::OsStrExt;
-    // SAFETY: CreateMutexW and GetLastError are standard Win32 APIs called with a valid null-terminated wide string.
-    unsafe {
-        unsafe extern "system" {
-            fn CreateMutexW(
-                lp_mutex_attributes: *const std::ffi::c_void,
-                b_initial_owner: i32,
-                lp_name: *const u16,
-            ) -> *mut std::ffi::c_void;
-            fn GetLastError() -> u32;
-            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-        }
-        const ERROR_ALREADY_EXISTS: u32 = 183;
-        let name: Vec<u16> = std::ffi::OsStr::new("Local\\syncdir_single_instance\0")
-            .encode_wide()
-            .collect();
-        let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
-        if handle.is_null() {
-            return None;
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            CloseHandle(handle);
-            return None;
-        }
-        Some(SingleInstanceGuard(handle))
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
-    Some(SingleInstanceGuard)
 }
 
 /// Structure containing OS and environment diagnostic information for troubleshooting.
@@ -268,118 +263,51 @@ impl SystemDiagnosticInfo {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+fn prepare_app_directory(app_dir: Result<PathBuf, SyncError>) -> Result<PathBuf, StartupNotice> {
+    let app_dir = app_dir.map_err(|error| {
+        StartupNotice::fatal(
+            "Could not find the syncdir application directory. Check that APPDATA points to your Windows profile's application data folder, then start syncdir again.",
+            error,
+        )
+    })?;
+    fs::create_dir_all(&app_dir).map_err(|error| {
+        StartupNotice::fatal(
+            format!(
+                "Could not create the syncdir application directory:\n{}\n\nCheck folder permissions, then start syncdir again.",
+                app_dir.display()
+            ),
+            error.into(),
+        )
+    })?;
+    Ok(app_dir)
+}
 
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "syncdir v{} — Windows background folder synchronization daemon",
-            env!("CARGO_PKG_VERSION")
-        );
-        println!("{}", syncdir::COPYRIGHT);
-        println!("{}", env!("CARGO_PKG_REPOSITORY"));
-        println!();
-        println!("USAGE:");
-        println!("    syncdir [OPTIONS]");
-        println!();
-        println!("OPTIONS:");
-        println!("    --help, -h               Print this help message and exit");
-        println!("    --version, -v            Print version and exit");
-        println!(
-            "    --register-startup       Register syncdir to start on Windows login and exit"
-        );
-        println!("    --unregister-startup     Remove syncdir from Windows startup and exit");
-        println!();
-        println!("When run without options, syncdir starts the background sync daemon.");
-        std::process::exit(0);
-    }
-
-    if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!(
-            "syncdir {} {}",
-            env!("CARGO_PKG_VERSION"),
-            syncdir::COPYRIGHT
-        );
-        std::process::exit(0);
-    }
-
-    if args.iter().any(|a| a == "--register-startup") {
-        match syncdir::startup::StartupRegistry::register() {
-            Ok(()) => println!("Successfully registered syncdir for Windows startup."),
-            Err(e) => {
-                eprintln!("Failed to register startup: {e}");
-                std::process::exit(1);
-            }
-        }
-        std::process::exit(0);
-    }
-
-    if args.iter().any(|a| a == "--unregister-startup") {
-        match syncdir::startup::StartupRegistry::unregister() {
-            Ok(()) => println!("Successfully removed syncdir from Windows startup."),
-            Err(e) => {
-                eprintln!("Failed to unregister startup: {e}");
-                std::process::exit(1);
-            }
-        }
-        std::process::exit(0);
-    }
-
-    // Enforce single-instance execution
-    let _mutex_guard = match acquire_single_instance_mutex() {
-        Some(handle) => handle,
-        None => {
-            eprintln!("syncdir is already running. Only one instance is allowed.");
-            std::process::exit(0);
-        }
+fn initialize_logging(log_dir: &Path) -> Result<WorkerGuard, StartupNotice> {
+    let on_error = |error| {
+        StartupNotice::fatal(
+            format!(
+                "Could not initialize syncdir logging at:\n{}\n\nCheck that the log folder is writable, then start syncdir again.",
+                log_dir.display()
+            ),
+            error,
+        )
     };
-
-    // Computes default app dir and sets up logging
-    let app_dir = match Config::default_app_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("Fatal error: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    if !app_dir.exists()
-        && let Err(e) = fs::create_dir_all(&app_dir)
-    {
-        eprintln!("Fatal error: Failed to create app directory: {e}");
-        std::process::exit(1);
-    }
-
-    let log_dir = app_dir.join("logs");
-    if !log_dir.exists()
-        && let Err(e) = fs::create_dir_all(&log_dir)
-    {
-        eprintln!("Fatal error: Failed to create log directory: {e}");
-        std::process::exit(1);
-    }
-
-    let file_appender = match Builder::new()
+    fs::create_dir_all(log_dir).map_err(|error| on_error(error.into()))?;
+    let file_appender = Builder::new()
         .rotation(Rotation::DAILY)
         .filename_prefix("syncdir.log")
         .max_log_files(7)
-        .build(&log_dir)
-    {
-        Ok(appender) => appender,
-        Err(e) => {
-            eprintln!("Fatal error: Failed to initialize log file writer: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+        .build(log_dir)
+        .map_err(|error| on_error(io::Error::other(error).into()))?;
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-
-    let stdout_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stdout)
-        .with_ansi(false);
-
+    let stdout_layer = cfg!(debug_assertions).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(io::stdout)
+            .with_ansi(false)
+    });
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking)
         .with_ansi(false);
@@ -388,7 +316,47 @@ fn main() {
         .with(env_filter)
         .with(stdout_layer)
         .with(file_layer)
-        .init();
+        .try_init()
+        .map_err(|error| on_error(io::Error::other(error).into()))?;
+    Ok(guard)
+}
+
+fn run_tray_launch(mode: TrayLaunch) -> u8 {
+    let report = |notice: StartupNotice, logging| {
+        report_startup(mode, &notice, logging, notify, &mut io::stderr().lock())
+    };
+
+    #[cfg(windows)]
+    let mutex_guard = match acquire_single_instance_mutex() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            let _ = writeln!(
+                io::stderr(),
+                "syncdir is already running. Only one instance is allowed."
+            );
+            return 0;
+        }
+        Err(error) => {
+            return report(
+                StartupNotice::fatal(
+                    "Could not check for a running syncdir instance. Sign out and back in, then start syncdir again.",
+                    error.into(),
+                ),
+                false,
+            );
+        }
+    };
+    #[cfg(not(windows))]
+    let mutex_guard = ();
+
+    let app_dir = match prepare_app_directory(Config::default_app_dir()) {
+        Ok(dir) => dir,
+        Err(notice) => return report(notice, false),
+    };
+    let _logging_guard = match initialize_logging(&app_dir.join("logs")) {
+        Ok(guard) => guard,
+        Err(notice) => return report(notice, false),
+    };
 
     let sys_info = SystemDiagnosticInfo::collect();
     let _host_span = tracing::info_span!("syncdir", host = %sys_info.hostname).entered();
@@ -399,14 +367,75 @@ fn main() {
         user = %sys_info.username,
         "System environment"
     );
+    let trigger = match mode {
+        TrayLaunch::Interactive => "Manual Launch",
+        TrayLaunch::Autostart => "Windows Auto-Start",
+    };
+    tracing::info!("syncdir initialized (Trigger: {trigger})");
+    install_panic_hook();
 
-    if args.iter().any(|a| a == "--autostart") {
-        tracing::info!("syncdir initialized (Trigger: Windows Auto-Start)");
-    } else {
-        tracing::info!("syncdir initialized (Trigger: Manual Launch)");
+    let config_path = app_dir.join("config.toml");
+    let config = match load_config(&config_path) {
+        Ok(Some(config)) => config,
+        Ok(None) => return report(StartupNotice::template_created(&config_path), true),
+        Err(notice) => return report(notice, true),
+    };
+
+    match run_daemon(config, config_path, &app_dir) {
+        Ok(TrayExitReason::UserExit) => {
+            tracing::info!("syncdir daemon shut down cleanly.");
+            0
+        }
+        Ok(TrayExitReason::Restart) => {
+            tracing::info!("Restarting syncdir daemon...");
+            match restart(mutex_guard, std::env::current_exe, |command| {
+                command.spawn().map(drop)
+            }) {
+                Ok(()) => 0,
+                Err(notice) => {
+                    // Reload came from a tray action even if this instance started at login.
+                    report_startup(
+                        TrayLaunch::Interactive,
+                        &notice,
+                        true,
+                        notify,
+                        &mut io::stderr().lock(),
+                    )
+                }
+            }
+        }
+        Err(error) => report(
+            StartupNotice::fatal(
+                format!(
+                    "Could not start or run syncdir. Check the logs at:\n{}\n\nCorrect the reported issue, then start syncdir again.",
+                    app_dir.join("logs").display()
+                ),
+                error,
+            ),
+            true,
+        ),
     }
+}
 
-    // Register panic hook to capture crash/panics
+fn main() -> ExitCode {
+    let mode = classify(std::env::args_os().skip(1));
+    ExitCode::from(dispatch(
+        mode,
+        |command| {
+            #[cfg(windows)]
+            let _console = windows_startup::prepare_cli_output();
+            run_cli(
+                command,
+                &StartupRegistry,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        },
+        run_tray_launch,
+    ))
+}
+
+fn install_panic_hook() {
     std::panic::set_hook(Box::new(|panic_info| {
         let payload = panic_info.payload();
         let message = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -424,33 +453,6 @@ fn main() {
         tracing::error!("Daemon panic at {location}: {message}");
         std::process::exit(1);
     }));
-
-    match try_main(app_dir) {
-        Ok(exit_reason) => match exit_reason {
-            TrayExitReason::UserExit => {
-                tracing::info!("syncdir daemon shut down cleanly.");
-            }
-            TrayExitReason::Restart => {
-                tracing::info!("Restarting syncdir daemon...");
-                // Drop the mutex guard BEFORE spawning so the new instance can acquire it immediately.
-                drop(_mutex_guard);
-                if let Ok(exe) = std::env::current_exe() {
-                    tracing::info!("Re-launching process: {}", exe.display());
-                    if let Err(e) = std::process::Command::new(&exe).spawn() {
-                        tracing::error!(
-                            error = %e,
-                            exe = %exe.display(),
-                            "Failed to re-launch syncdir process"
-                        );
-                    }
-                }
-            }
-        },
-        Err(e) => {
-            tracing::error!("Fatal error: {e}");
-            std::process::exit(1);
-        }
-    }
 }
 
 #[cfg(test)]

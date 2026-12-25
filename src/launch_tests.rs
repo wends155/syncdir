@@ -1,4 +1,5 @@
 use super::*;
+use crate::launch::{CliCommand, LaunchMode};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::io;
@@ -10,12 +11,21 @@ use windows_startup::{OutputStream, preserve_cli_streams};
 fn cli_routing_precedes_single_instance_check() {
     let instances = Cell::new(1);
     for (args, expected) in [
-        (&["--version", "--register-startup", "-h"][..], CliCommand::Help),
+        (
+            &["--version", "--register-startup", "-h"][..],
+            CliCommand::Help,
+        ),
         (&["--autostart", "--help"][..], CliCommand::Help),
         (&["--unregister-startup", "-v"][..], CliCommand::Version),
         (&["--autostart", "--version"][..], CliCommand::Version),
-        (&["--unregister-startup", "--register-startup"][..], CliCommand::Register),
-        (&["--autostart", "--unregister-startup"][..], CliCommand::Unregister),
+        (
+            &["--unregister-startup", "--register-startup"][..],
+            CliCommand::Register,
+        ),
+        (
+            &["--autostart", "--unregister-startup"][..],
+            CliCommand::Unregister,
+        ),
     ] {
         let status = dispatch(
             classify(args.iter().copied()),
@@ -31,7 +41,10 @@ fn cli_routing_precedes_single_instance_check() {
         assert_eq!(status, 0);
         assert_eq!(instances.get(), 1);
     }
-    assert_eq!(classify(["--unknown"]), LaunchMode::Tray(TrayLaunch::Interactive));
+    assert_eq!(
+        classify(["--unknown"]),
+        LaunchMode::Tray(TrayLaunch::Interactive)
+    );
     assert_eq!(
         classify(["--unknown", "--autostart"]),
         LaunchMode::Tray(TrayLaunch::Autostart)
@@ -81,9 +94,9 @@ fn startup_failures_report_once_without_exposing_raw_configuration() {
     let unavailable = prepare_app_directory(Err(SyncError::config("missing APPDATA"))).unwrap_err();
     assert_eq!(prepare_app_directory(Ok(app_dir.clone())).unwrap(), app_dir);
     fs::write(&logs, "a file occupies the log directory").unwrap();
-    let log_failure = initialize_logging(&logs).err().expect("log setup should fail");
+    let log_failure = initialize_logging(&logs).expect_err("log setup should fail");
     fs::write(&config, "source_dir = [secret-value").unwrap();
-    let config_failure = load_config(&config).err().expect("config should fail");
+    let config_failure = load_config(&config).expect_err("config should fail");
 
     for (notice, logging, expected) in [
         (unavailable, false, "APPDATA"),
@@ -93,9 +106,15 @@ fn startup_failures_report_once_without_exposing_raw_configuration() {
         for mode in [TrayLaunch::Interactive, TrayLaunch::Autostart] {
             let mut output = Vec::new();
             let mut dialogs = Vec::new();
-            let status = report_startup(mode, &notice, logging, |kind, message| {
-                dialogs.push((kind, message.to_owned()));
-            }, &mut output);
+            let status = report_startup(
+                mode,
+                &notice,
+                logging,
+                |kind, message| {
+                    dialogs.push((kind, message.to_owned()));
+                },
+                &mut output,
+            );
             assert_eq!(status, 1);
             if mode == TrayLaunch::Interactive {
                 assert_eq!(dialogs.len(), 1);
@@ -119,7 +138,11 @@ fn template_reports_full_path_and_never_overwrites_config() {
     let profile = tempfile::tempdir().unwrap();
     let path = profile.path().join("config.toml");
     assert!(load_config(&path).unwrap().is_none());
-    assert!(fs::read_to_string(&path).unwrap().contains("syncdir Configuration File"));
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("syncdir Configuration File")
+    );
     fs::write(&path, "source_dir = [invalid").unwrap();
     assert!(load_config(&path).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "source_dir = [invalid");
@@ -128,9 +151,18 @@ fn template_reports_full_path_and_never_overwrites_config() {
     for mode in [TrayLaunch::Interactive, TrayLaunch::Autostart] {
         let mut dialogs = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(report_startup(mode, &notice, true, |kind, message| {
-            dialogs.push((kind, message.to_owned()));
-        }, &mut stderr), 0);
+        assert_eq!(
+            report_startup(
+                mode,
+                &notice,
+                true,
+                |kind, message| {
+                    dialogs.push((kind, message.to_owned()));
+                },
+                &mut stderr
+            ),
+            0
+        );
         assert!(stderr.is_empty());
         if mode == TrayLaunch::Interactive {
             assert_eq!(dialogs.len(), 1);
@@ -183,9 +215,18 @@ fn restart_releases_guard_and_requests_one_direct_child() {
         assert_eq!(launches.get(), u8::from(failure != Some("lookup")));
         if let Some(failure) = failure {
             let mut dialogs = Vec::new();
-            assert_eq!(report_startup(TrayLaunch::Interactive, &result.unwrap_err(), true, |_, message| {
-                dialogs.push(message.to_owned());
-            }, &mut io::sink()), 1);
+            assert_eq!(
+                report_startup(
+                    TrayLaunch::Interactive,
+                    &result.unwrap_err(),
+                    true,
+                    |_, message| {
+                        dialogs.push(message.to_owned());
+                    },
+                    &mut io::sink()
+                ),
+                1
+            );
             assert_eq!(dialogs.len(), 1);
             assert!(dialogs[0].contains("start syncdir manually"), "{failure}");
         } else {
@@ -196,7 +237,12 @@ fn restart_releases_guard_and_requests_one_direct_child() {
 
 #[test]
 fn cli_console_attachment_preserves_individual_redirects() {
-    for before in [[Some(10), None], [None, Some(20)], [Some(10), Some(20)], [None, None]] {
+    for before in [
+        [Some(10), None],
+        [None, Some(20)],
+        [Some(10), Some(20)],
+        [None, None],
+    ] {
         let mut after = before;
         let actual = RefCell::new(before);
         let attempts = Cell::new(0);
