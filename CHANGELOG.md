@@ -7,14 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Rebuild large files on destination drift and invalidate cached hashes before in-place writes.
-- Add opt-in content verification and repair through `SYNCDIR_VERIFY_SECONDS` and `SyncEngine::run_verification_scan`.
-- Check destination length and modification time before skipping a tracked file.
-- Use the archive name for retention and capacity ordering. Preserve entries whose archive time cannot be established.
+## [v0.1.14] - 2026-12-25
 
-## [v0.1.14] - 2026-09-08
+### Added
+- Optional content verification compares source and destination bytes and repairs mismatches, including edits that preserve file size and timestamps. Set `SYNCDIR_VERIFY_SECONDS` before startup to enable periodic checks. The default is off to limit network traffic.
+- Library callers can request a cancellable verification pass with `SyncEngine::run_verification_scan`.
+- GitHub Actions runs tests, formatting checks and Clippy on Windows.
 
 ### Fixed
+- Ordinary scans check destination size and modification time before skipping a tracked file. Large files are rebuilt when the target no longer matches the saved snapshot.
+- Delta updates invalidate cached hashes before writing, so an interrupted transfer cannot leave stale hashes trusted on retry.
+- Archive cleanup uses the deletion timestamp in the archive name for both retention and capacity ordering. Unknown or future timestamps are preserved with a warning.
+- Offline workers avoid busy polling when queued changes are overdue.
+- Target configuration now rejects overlapping folders, zero timeouts and invalid block thresholds.
 - **Cold Boot Timer Underflow**:
   - Replaced `checked_sub(retry_interval).unwrap_or_else(Instant::now)` in `SyncDaemon::start` and `start_sync_worker` with `Option<Instant>` initialized to `None`, eliminating the up to 10-second initial startup delay for presence checks.
 - **Ordered Daemon Shutdown & Deadlock Prevention**:
