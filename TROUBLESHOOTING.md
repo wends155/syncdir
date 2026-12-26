@@ -39,3 +39,19 @@ if ($source.Hash -ne $target.Hash) { throw 'Copies differ' }
 4. Restart, choose **Sync Now**, and compare the recovered file on each target. Use verification if an existing copy still differs.
 
 If no entry exists, check independent backups. Ordinary overwrites are not archived. The 10 GiB limit can evict files before 30 days. See [retention rules](README.md#archive-retention).
+
+## Scheduled backups
+
+See the [backup guide](docs/backups.md) for the development configuration and restore procedure.
+
+| Symptom | Check and recover |
+|---|---|
+| No backup menu | Confirm this is a backup-capable build, jobs are enabled and the whole file was reloaded. Keep mirror keys above the first table. |
+| Last check is newer than last snapshot | Unchanged content can skip a revision after verification. Use **Force New Snapshot** for a separate copy. |
+| Locked file, changed source or incomplete scan | Finish saving, close the engineering project if appropriate and allow a retry. Investigate empty sources and unexpected reductions before trusting the next revision. |
+| Offline, access denied or low space | Check the signed-in account, share availability, free space for a full copy and the destination root. Reconnect the same share. Do not repoint the drive while a job is pending. |
+| Pending or blocked recovery | Keep the journal, lock files, staging data, manifests and final folders intact. Stop competing writers. Record job and operation IDs from **View Logs** and confirm ownership and destination identity before recovery. Never manually promote a partial copy. |
+| Exit or reload takes time | Let the current Windows I/O call return. Restore network availability. Do not launch a second writer against that share. |
+| Changed or disabled job | Old requests may be parked under the earlier configuration. Check job status and logs before requesting work under changed paths. |
+
+To downgrade, exit and wait for writers to stop. Preserve all backup state and folders. Restore the prior executable and saved sync-only config together. For backup-only use, leave the old executable stopped until you have a valid sync configuration. Earlier versions cannot run these schedules.

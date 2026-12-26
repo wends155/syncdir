@@ -1,0 +1,82 @@
+# Scheduled project backups
+
+This development build adds independent full-folder backups. Published v0.1.15 supports real-time mirrors only. A mirror updates its destination in place. A backup creates a separate dated folder you can open in Explorer. No scheduled backup removes a completed folder. Allow space for every revision plus an in-progress copy and metadata.
+
+## First backup
+
+Start with disposable projects and a dedicated, empty destination on a local disk. For shared storage, verify your Windows account can read, create, rename and lock files on the share. Use a UNC path such as `\\NAS\Backups\ABB`. Validate your NAS before relying on it. No credentials belong in the file.
+
+1. Choose **Open Config** in the tray. Save a copy of your existing `%APPDATA%\syncdir\config.toml` outside all monitored folders.
+2. For **backup only**, replace the mirror settings with the first example. For **both**, append it after all existing mirror keys. For **sync only**, leave the existing file unchanged. Replace paths before starting. Keep sources, output folders, app settings and state trees separate.
+3. Choose **Reload Config**. A rejected configuration leaves the running instance in place. Open **Backups** and choose the project's **Back Up Now** to get an immediate first snapshot. The scheduler begins with the next future slot.
+4. Check **View Logs**, then **Open Latest Backup**. Compare the files and open a separate restored copy before relying on a backup.
+
+### Backup tables
+
+```toml
+[backup_settings]
+max_concurrent_jobs = 1
+bandwidth_limit_mbps = 0
+retry_interval_minutes = 15
+
+[[backups]]
+id = "abb-sagmill"
+name = "ABB SAG Mill"
+enabled = true
+source_dir = 'C:\ABB\Programs\SAGMill'
+destination_dir = 'D:\Backups\ABB'
+skip_unchanged = true
+folder_pattern = "{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}"
+
+[backups.schedule]
+frequency = "monthly"
+day_of_month = 26
+time = "22:00"
+
+[[backups]]
+id = "ge-crusher"
+name = "GE Crusher"
+source_dir = 'C:\GE\Projects\Crusher'
+destination_dir = 'D:\Backups\GE'
+
+[backups.schedule]
+frequency = "weekly"
+day_of_week = "Sunday"
+time = "21:00"
+```
+
+### Optional root settings for a combined file
+
+Put the following block **above** the backup tables when setting up a new mirror. Existing mirror users can retain their current settings. A mirror can overwrite destination edits.
+
+```toml
+source_dir = 'C:\MirrorSource'
+dest_dir = 'D:\MirrorTarget'
+debounce_seconds = 3
+propagate_deletions = false
+block_sync_threshold_bytes = 10485760
+block_size_bytes = 1048576
+verify_writes = true
+retry_interval_seconds = 10
+```
+
+## How jobs run
+
+- Each job needs a stable unique ID, a display name, one source folder, one destination and a schedule. Use letters, digits, underscores or hyphens for IDs. Changing a name leaves the job identity intact. Keep separate IDs per workstation and assign each a separate project folder. One worker runs at a time.
+- Jobs are enabled by default. For daily runs use `frequency = "daily"` with only `time = "HH:MM"` in local 24-hour time. Weekly jobs add an English weekday, monthly jobs a day from 1 to 31. A missing month day moves to the last day of the month. The next month returns to the configured day. A daylight-saving gap moves to the first valid minute. A repeated time runs once.
+- Windows must have a signed-in user running syncdir. After an outage the scheduler coalesces missed runs into one catch-up. A December 26 run started December 28 uses the December 28 date. The next regular date stays January 26.
+- **Back Up Now** and **Back Up All Now** honor `skip_unchanged` (default true). An unchanged check verifies the previous copy before skipping. The last check can be newer than the last actual snapshot. **Force New Snapshot** requests a distinct verified copy even for identical content.
+- The default pattern gives `2026\December\SAGMill_12_26_2026`. Additional revisions have numeric suffixes. Templates accept `{year}`, `{YYYY}`, `{YY}`, `{MM}`, `{month_name}`, `{month_short}`, `{DD}`, `{weekday}`, `{HH}`, `{mm}`, `{ss}`, `{source_name}`, `{job_name}` and `{computer_name}`. Use safe relative names. Keep `.syncdir` and `Archive` reserved.
+- The global bandwidth cap is in decimal megabits per second. Zero means unlimited. Verification and copying transfer data multiple times and share the cap. The real-time mirror runs independently.
+- The local journal at `%LOCALAPPDATA%\syncdir\backup_state.db` tracks requests, scheduling and ownership. Keep its directory on a fixed local disk. The destination's `.syncdir` directory holds manifests, pending work and coordination files. Preserve both. Never clear them to bypass an ownership or recovery warning.
+- ZIP archival and retention policies are future features. Omit those tables. There is no automatic pruning of completed snapshots.
+
+## Restore and limitations
+
+1. Choose **Open Backup Location**. Match the desired revision with its completed record under `.syncdir\manifests\<job-id>`. Never recover from a staging directory. A folder alone is insufficient proof of completion after a crash.
+2. Copy the complete folder to a new, clean location outside all sync and backup roots. Leave the original backup intact. Compare every relative path, file size, empty directory and file BLAKE3 digest with the manifest. A BLAKE3 utility such as `b3sum` can check individual files. Investigate extra or missing entries.
+3. Open the restored copy offline in the appropriate ABB Compact Control Builder or GE PAC Machine Edition version. Check dependencies, references and offline compilation. Keep tests disconnected from production controllers.
+
+Two source scans and independent destination reads detect many concurrent edits. They cannot guarantee a consistent application database. A project may require a vendor export or dependencies outside the folder. Avoid saving or building during the copy. Do not rely on preservation of ACLs, alternate streams, link relationships or other NTFS-specific attributes. Unsupported or locked files can prevent publication. Protect writable shares with independent NAS snapshots or offline copies.
+
+For interrupted operations and downgrade guidance, see [Troubleshooting](../TROUBLESHOOTING.md#scheduled-backups).

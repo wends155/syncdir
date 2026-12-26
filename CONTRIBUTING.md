@@ -63,3 +63,13 @@ Record operating system, filesystem, share type, timestamps and results. Hosted 
 2. Pushing a version tag triggers [Windows packaging](.github/workflows/package.yml). The [release script](scripts/build-release.ps1) runs quality checks, builds and checks the optimized binary, checks CRT dependencies when dumpbin is available and packages the executable, license and README. The workflow verifies the checksum and extracted executable before uploading the artifact. Check the log for skipped checks.
 3. Create a draft release for the same tag. Run [Stage Windows release assets](.github/workflows/stage.yml) from main with the successful tag packaging run ID. This uploads the ZIP and checksum to the draft.
 4. Download both files, compare SHA-256 using the [installation instructions](README.md#install-on-windows-x64), inspect the archive and review release notes before publishing. Verify the public links afterwards.
+
+## Backup acceptance
+
+Use disposable APPDATA and LOCALAPPDATA trees, disjoint sources and outputs and a session without another instance. The desktop workflow verifies the v0.1.15 rollback ZIP before using its executable. For a local run with a verified previous executable, use PowerShell 7.
+
+```powershell
+./scripts/test-windows-backups.ps1 -Exe ./target/release/syncdir.exe -TestRoot $env:TEMP -EvidenceDir ./evidence/backups -PreviousExe ./rollback-015/syncdir.exe
+```
+
+The package workflow uses `-Smoke` against the extracted binary. Review the JSON evidence for skipped or failed cases. Keep actual workstation and project data out of artifacts. Record the tested commit, Windows and storage versions, times, inventory counts and result for each [manual gate](proposal/implementation_plan_v0.2.0.md#manual-acceptance). Include real SMB reconnects, two-host locking, clean offline restores in ABB Compact Control Builder and GE PAC Machine Edition, dependency checks, and actual sign-in and downgrade. Stop release if a required result is missing.

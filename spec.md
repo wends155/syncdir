@@ -643,3 +643,12 @@ See [Windows CI](https://github.com/wends155/syncdir/actions/workflows/windows.y
 - `scripts/check-quality.ps1`: Code quality pipeline executing formatting, linter, tests, and static analysis.
 - `scripts/build-release.ps1`: Release compilation and artifact packaging with static MSVC CRT linking.
 - `scripts/test-windows-startup.ps1`: Startup, CLI and package regression checks on Windows.
+
+## Scheduled backup development contract
+
+The [backup guide](docs/backups.md) defines the accepted job tables and the [implementation plan](proposal/implementation_plan_v0.2.0.md) records the acceptance matrix. The v0.1.15 baseline above remains the compatibility control.
+
+- B01–B06 cover legacy, combined and backup-only modes, typed schedules, path safety and reload rejection. Check `tests/backup_config.rs` and `tests/backup_examples.rs`.
+- B07–B14 cover deterministic content inventory, forced copies, exclusive publication and interruption recovery. A successful revision includes the verified files and a separate committed manifest. Unknown access is not proof of deletion.
+- B15–B20 cover local calendar slots, persisted intent, throttling, cancellation and tray actions. A manual request does not consume the next scheduled slot.
+- B21–B26 include executable-level checks, package verification, performance and restore evidence. Hosted checks are only part of acceptance. M01–M04 require real storage, isolated vendor restores and a signed-in workstation. No automatic archival or retention belongs to this contract.

@@ -434,3 +434,23 @@ block_sync_threshold_bytes = 10485760 # 10 MiB
 block_size_bytes = 1048576 # 1 MiB
 verify_writes = true # Verify rewritten blocks by hashing read-back bytes
 ```
+
+## Scheduled backup subsystem
+
+The application loader combines an optional complete legacy mirror with independent jobs. The library coordinator owns the optional mirror and passes a backup session to the tray. The tray submits actions off the UI thread, polls in-memory status and waits for the backup worker to stop before returning a restart request. The backup manager serializes local journal updates separately from file transfers. The mirror worker signals activity so backup chunks can yield. The snapshot path never invokes mirror deletion, signature-cache migration or in-place delta writes.
+
+```mermaid
+flowchart TD
+    Config[ApplicationConfig] --> Sync[Optional SyncDaemon]
+    Config --> Tray[One Windows tray]
+    Tray --> Actions[Backup actions]
+    Actions --> Manager[Schedule controller]
+    Manager <--> Journal[Local SQLite journal]
+    Manager --> Worker[Single snapshot worker]
+    Worker --> Scan[Source inventory and strict staging]
+    Scan --> Verify[Independent stage and source reads]
+    Verify --> Publish[Exclusive rename and manifest commit]
+    Publish --> Manager
+```
+
+Each request has an immutable operation ID. Attempts receive distinct staging paths. A server-side file lock serializes publication to the destination root. Prepared records bridge the gap between a directory rename and a committed manifest. SQLite and SMB do not share a transaction. Reconciliation must establish ownership and identity before treating an existing folder as a completed request. Ambiguity must preserve existing data.

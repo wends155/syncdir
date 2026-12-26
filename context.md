@@ -432,3 +432,7 @@ This file documents the chronological history, design decisions, and rules conte
 The previous source-only skip could leave a shortened target untouched. The worker now checks the destination against the previous record before reusing signatures. Invalidating that record before a delta write trades extra work after interruption for a reliable rebuild. The two-second target timestamp tolerance still admits equal-size edits, so operators can opt into byte comparisons at the cost of reading both copies.
 
 Archive names carry the deletion time because renaming can preserve old filesystem timestamps. Entries of uncertain age are protected even if cleanup cannot reach its size limit. The [recovery scenarios](spec.md#recovery-acceptance-criteria) track incomplete directory reporting, archive namespace collisions and outstanding live SMB validation.
+
+## Scheduled backup development
+
+The application reads one config.toml. Backup jobs preserve independent, full revisions and use a separate local journal and destination metadata. Existing mirror settings remain top-level and optional as a complete group. Keep historical backup removal outside this milestone. See the [implementation plan](proposal/implementation_plan_v0.2.0.md) and [operator guide](docs/backups.md).
