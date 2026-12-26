@@ -8,6 +8,7 @@ mod tests;
 #[cfg(test)]
 std::thread_local! {
     static STOP_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OMIT_DIRECTORY_ENTRY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 use super::Job;
@@ -609,14 +610,20 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
 }
 
 fn read_dir_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
-    fs::read_dir(path)
+    let entries = fs::read_dir(path)
         .map_err(|e| context("enumerate destination metadata", e))?
         .map(|entry| {
             entry
                 .map(|entry| entry.path())
                 .map_err(|e| context("read destination metadata entry", e))
+        });
+    #[cfg(test)]
+    let entries = entries.filter(|entry| {
+        !entry.as_ref().is_ok_and(|path| {
+            OMIT_DIRECTORY_ENTRY.with(|omit| omit.borrow().as_ref() == Some(path))
         })
-        .collect()
+    });
+    entries.collect()
 }
 
 fn uninitialized(path: &Path) -> Result<bool, String> {
@@ -738,12 +745,16 @@ fn commit_final(
         .sync_all()
         .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
     record.status = "committed".to_owned();
+    #[cfg(test)]
+    crash_at("verified");
     record.completed = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
     write_record(
         &store.manifest_path(&record.job_id, &record.operation_id),
         &record,
     )
     .map_err(|error| format!("uncertain: cannot commit destination metadata: {error}"))?;
+    #[cfg(test)]
+    crash_at("committed");
     tracing::info!(
         job_id = %record.job_id,
         operation_id = %record.operation_id,
@@ -794,6 +805,7 @@ fn recover(
         return Ok(Some((final_path, true, record.warning.clone())));
     }
 
+    let mut local_intent_still_staged = false;
     for job_dir in read_dir_paths(&store.pending)? {
         let job = component_name(&job_dir)?;
         let _job_pin =
@@ -830,6 +842,7 @@ fn recover(
                 let final_matches =
                     final_owner.as_ref().map(|pin| &pin.identity) == Some(&record.directory_id);
                 if stage.is_some() && !final_matches {
+                    local_intent_still_staged |= local.matches(&record);
                     break;
                 }
                 if job != spec.job_id || operation != request.operation {
@@ -855,6 +868,12 @@ fn recover(
                 );
             }
         }
+    }
+    if local.latest.is_some() && !local_intent_still_staged {
+        return Err(
+            "uncertain: destination listing did not confirm the local intent is still staged"
+                .into(),
+        );
     }
     Ok(None)
 }
@@ -1038,6 +1057,8 @@ fn run(
         .map_err(|error| context("open staging operation directory", error))?;
     let staging = staging_operation.join(request.attempt);
     let staging_pin = create_directory(&staging, "create exclusive staging attempt")?;
+    #[cfg(test)]
+    crash_at("stage");
     tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Staging backup snapshot");
     source
         .materialize(spec.source, &staging, cancel, throttle)
@@ -1133,13 +1154,19 @@ fn run(
             .sync_all()
             .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
         write_record(&pending_op.join(intent_file(record.intent)), &record)?;
+        #[cfg(test)]
+        crash_at("pending");
         local.persist(&record)?;
+        #[cfg(test)]
+        crash_at("receipt");
         check_cancel(cancel).map_err(|error| error.to_string())?;
         let final_path = store
             .destination
             .join(paths::published_relative(&record.final_path)?);
         match paths::rename_exclusive(&staging, &final_path) {
             Ok(()) => {
+                #[cfg(test)]
+                crash_at("rename");
                 #[cfg(test)]
                 if STOP_AFTER_RENAME.with(|stop| stop.replace(false)) {
                     return Err("uncertain: simulated lost rename acknowledgement".into());
@@ -1161,4 +1188,13 @@ fn run(
         }
     }
     Err("blocked: snapshot name suffixes exhausted".into())
+}
+
+// Only the disposable child process in the crash matrix selects a boundary.
+// Exit without unwinding so the OS releases all outstanding handles.
+#[cfg(test)]
+pub(super) fn crash_at(boundary: &str) {
+    if std::env::var("SYNCDIR_UNIT_CRASH").as_deref() == Ok(boundary) {
+        std::process::exit(71);
+    }
 }

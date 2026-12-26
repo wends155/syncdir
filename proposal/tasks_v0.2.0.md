@@ -2,7 +2,17 @@
 
 [Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md)
 
-All items are pending. Sol owns implementation, Astra independently reviews evidence and Codex controls integration. Attach results to the exact revision. Recheck after changes.
+Implementation is on `feat/scheduled-backups-v0.2.0`. Checked file entries indicate work present on the branch. Unchecked entries include partial coverage and proposed file splits that were consolidated. Release approval remains pending.
+
+The first integrated baseline at `ac7377f` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52023082359), [desktop](https://github.com/wends155/syncdir/actions/runs/52023085259) and [package checks](https://github.com/wends155/syncdir/actions/runs/52023088235). Recheck the branch head after recovery changes.
+
+| Planned phase | Implementation |
+| --- | --- |
+| P0 and P1 | Dependencies in `47a944d` and combined configuration in `d364407`. Application loading lives in `src/backup/mod.rs`. |
+| P2 through P5 | Integrated together in `d803490`. Inventory and paths live under `snapshot/`, publication and recovery in `snapshot.rs`, SQLite and calendar under `manager/`, throttling in `manager.rs` and tray actions in `src/tray/backups.rs`. |
+| P6 | Windows automation in `d9d81e7`, documentation in `92451dc`, additional recovery controls and test evidence from `ac7377f` onward. See [backup acceptance](../CONTRIBUTING.md#backup-acceptance). |
+
+Sol owns implementation, Astra independently reviews evidence and Codex controls integration. Attach results to the exact revision. Recheck after changes.
 
 ## Objectives
 
@@ -19,8 +29,8 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 - [ ] Sol records a failing regression or baseline control before implementation.
 - [ ] [TEST] `tests/backup_baseline.rs`
 - [ ] [TEST] `tests/support/backup.rs`
-- [ ] [MODIFY] `Cargo.toml`
-- [ ] [MODIFY] `Cargo.lock`
+- [x] [MODIFY] `Cargo.toml`
+- [x] [MODIFY] `Cargo.lock`
 - [ ] Record commit, OS, shell, toolchain, registry test exclusion and baseline workflow URLs. Characterize public consumers and run disposable filesystem probes for stable identity, no-replace rename, locks, timestamps, streams and resource use. Define deterministic clock, fault hooks and protected sentinel fixtures. Agree defaults, supported storage capabilities and performance budget before coding.
 - [ ] Astra rechecks after remediation. Baseline reproducible, unsupported targets explicitly classified and no real profile touched.
 - [ ] Codex records green gate results, commit SHA and evidence links.
@@ -29,13 +39,13 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 
 - [ ] Astra reviews risks and controls for B01–B04.
 - [ ] Sol records a failing regression or baseline control before implementation.
-- [ ] [TEST] `tests/backup_config.rs`
-- [ ] [TEST] `src/config.rs`
-- [ ] [TEST] `src/launch_tests.rs`
+- [x] [TEST] `tests/backup_config.rs`
+- [x] [TEST] `src/config.rs`
+- [x] [TEST] `src/launch_tests.rs`
 - [ ] [NEW] `src/config/application.rs`
-- [ ] [MODIFY] `src/config.rs`
-- [ ] [MODIFY] `src/main.rs`
-- [ ] [MODIFY] `src/daemon.rs`
+- [x] [MODIFY] `src/config.rs`
+- [x] [MODIFY] `src/main.rs`
+- [x] [MODIFY] `src/daemon.rs`
 - [ ] Build typed settings and a pure app loader. Extract shared validation without changing legacy behavior. Exercise combined input via fixtures and validate at the handler boundary. Reject activation of configured jobs with a clear unsupported message until P5 wires the worker.
 - [ ] Astra rechecks after remediation. All three modes parse and legacy controls remain green. Unsupported input fails before writes.
 - [ ] Codex records green gate results, commit SHA and evidence links.
@@ -47,13 +57,13 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 - [ ] [TEST] `tests/property_tests.rs`
 - [ ] [TEST] `src/backup/manifest.rs`
 - [ ] [TEST] `src/backup/paths.rs`
-- [ ] [TEST] `src/backup/snapshot.rs`
-- [ ] [NEW] `src/backup/mod.rs`
+- [x] [TEST] `src/backup/snapshot.rs`
+- [x] [NEW] `src/backup/mod.rs`
 - [ ] [NEW] `src/backup/manifest.rs`
 - [ ] [NEW] `src/backup/paths.rs`
 - [ ] [NEW] `src/backup/naming.rs`
-- [ ] [NEW] `src/backup/snapshot.rs`
-- [ ] [MODIFY] `src/lib.rs`
+- [x] [NEW] `src/backup/snapshot.rs`
+- [x] [MODIFY] `src/lib.rs`
 - [ ] [MODIFY] `src/error.rs`
 - [ ] Create validated identities, path graph and template types, strict cancellable inventory, versioned manifest and independently verified staging primitives. Introduce internal directory and clock seams. Exercise in isolated roots only. Defer publication until P3.
 - [ ] Astra rechecks after remediation. No partial inventory can succeed and no test writes outside staging.
@@ -70,7 +80,7 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 - [ ] [NEW] `src/backup/locking.rs`
 - [ ] [NEW] `src/backup/recovery.rs`
 - [ ] [NEW] `src/backup/publish.rs`
-- [ ] [MODIFY] `src/backup/snapshot.rs`
+- [x] [MODIFY] `src/backup/snapshot.rs`
 - [ ] Build local migrations, operation state transitions, lock guards and immutable destination records. Wire duplicate checks, exclusive publication and idempotent reconciliation. Run fault injection in a subprocess using test-only hooks. No release test switch.
 - [ ] Astra rechecks after remediation. Every failpoint recovers to one verified success or an explicit unresolved operation. Previous and foreign data remain intact.
 - [ ] Codex records green gate results, commit SHA and evidence links.
@@ -80,16 +90,16 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 - [ ] Astra reviews risks and controls for B15–B19, B24.
 - [ ] Sol records a failing regression or baseline control before implementation.
 - [ ] [TEST] `src/backup/scheduler.rs`
-- [ ] [TEST] `src/backup/manager.rs`
+- [x] [TEST] `src/backup/manager.rs`
 - [ ] [TEST] `src/backup/bandwidth.rs`
 - [ ] [TEST] `benches/backup.rs`
 - [ ] [NEW] `src/backup/scheduler.rs`
-- [ ] [NEW] `src/backup/manager.rs`
+- [x] [NEW] `src/backup/manager.rs`
 - [ ] [NEW] `src/backup/bandwidth.rs`
-- [ ] [MODIFY] `src/backup/mod.rs`
-- [ ] [MODIFY] `src/sync/worker.rs`
+- [x] [MODIFY] `src/backup/mod.rs`
+- [x] [MODIFY] `src/sync/worker.rs`
 - [ ] [MODIFY] `src/sync/mod.rs`
-- [ ] [MODIFY] `src/daemon.rs`
+- [x] [MODIFY] `src/daemon.rs`
 - [ ] Implement injected civil and monotonic clocks, persisted slot reconciliation, bounded queue, cancellable single worker, backoff and shared limiter. Signal mirror activity at worker boundaries. Benchmark chunking and rate limits. Keep SQLite access serialized and independent of UI work.
 - [ ] Astra rechecks after remediation. Prove bounded queue behavior, no lost force request, correct catch-up, aggregate rate control and foreground progress.
 - [ ] Codex records green gate results, commit SHA and evidence links.
@@ -98,17 +108,17 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 
 - [ ] Astra reviews risks and controls for B02–B04, B17, B19–B22.
 - [ ] Sol records a failing regression or baseline control before implementation.
-- [ ] [TEST] `src/launch_tests.rs`
-- [ ] [TEST] `src/tray.rs`
+- [x] [TEST] `src/launch_tests.rs`
+- [x] [TEST] `src/tray.rs`
 - [ ] [TEST] `tests/integration_tests.rs`
-- [ ] [TEST] `scripts/test-windows-backups.ps1`
+- [x] [TEST] `scripts/test-windows-backups.ps1`
 - [ ] [NEW] `src/application.rs`
-- [ ] [NEW] `src/tray/backups.rs`
-- [ ] [MODIFY] `src/main.rs`
-- [ ] [MODIFY] `src/lib.rs`
-- [ ] [MODIFY] `src/daemon.rs`
-- [ ] [MODIFY] `src/tray.rs`
-- [ ] [MODIFY] `.github/workflows/windows-desktop-tests.yml`
+- [x] [NEW] `src/tray/backups.rs`
+- [x] [MODIFY] `src/main.rs`
+- [x] [MODIFY] `src/lib.rs`
+- [x] [MODIFY] `src/daemon.rs`
+- [x] [MODIFY] `src/tray.rs`
+- [x] [MODIFY] `.github/workflows/windows-desktop-tests.yml`
 - [ ] Wire the coordinator into startup and reload. Keep the winit loop on the main thread. Pass optional engine handles and typed backup commands to the tray. Connect first-run template, statuses, Explorer actions and shutdown fencing. Test construction errors and partial startup teardown.
 - [ ] Astra rechecks after remediation. Real backup-only and combined desktop runs pass. Invalid reload is nondisruptive. No orphan writer, extra console or stale UI state.
 - [ ] Codex records green gate results, commit SHA and evidence links.
@@ -117,22 +127,22 @@ All items are pending. Sol owns implementation, Astra independently reviews evid
 
 - [ ] Astra reviews risks and controls for B01–B26, M01–M04.
 - [ ] Sol records a failing regression or baseline control before implementation.
-- [ ] [TEST] `tests/backup_examples.rs`
+- [x] [TEST] `tests/backup_examples.rs`
 - [ ] [TEST] `scripts/test-windows-desktop.ps1`
 - [ ] [TEST] `scripts/test-windows-startup.ps1`
 - [ ] [TEST] `scripts/test-windows-shells.ps1`
-- [ ] [TEST] `scripts/test-windows-backups.ps1`
-- [ ] [NEW] `docs/backups.md`
-- [ ] [MODIFY] `.github/workflows/windows.yml`
-- [ ] [MODIFY] `.github/workflows/package.yml`
-- [ ] [MODIFY] `CONTRIBUTING.md`
-- [ ] [MODIFY] `README.md`
-- [ ] [MODIFY] `TROUBLESHOOTING.md`
-- [ ] [MODIFY] `architecture.md`
-- [ ] [MODIFY] `spec.md`
-- [ ] [MODIFY] `context.md`
-- [ ] [MODIFY] `CHANGELOG.md`
-- [ ] [MODIFY] `src/lib.rs`
+- [x] [TEST] `scripts/test-windows-backups.ps1`
+- [x] [NEW] `docs/backups.md`
+- [x] [MODIFY] `.github/workflows/windows.yml`
+- [x] [MODIFY] `.github/workflows/package.yml`
+- [x] [MODIFY] `CONTRIBUTING.md`
+- [x] [MODIFY] `README.md`
+- [x] [MODIFY] `TROUBLESHOOTING.md`
+- [x] [MODIFY] `architecture.md`
+- [x] [MODIFY] `spec.md`
+- [x] [MODIFY] `context.md`
+- [x] [MODIFY] `CHANGELOG.md`
+- [x] [MODIFY] `src/lib.rs`
 - [ ] Run full regression and restore drills, package smoke tests and docs validation. Deliver operator guides, examples, compatibility evidence, risk register and downgrade evidence. Run on an exact candidate SHA. Keep publishing a separate decision.
 - [ ] Astra rechecks after remediation. Astra records findings and independent verdict. Codex attaches results, confirms manual gates or marks release blocked and lists outstanding work.
 - [ ] Codex records green gate results, commit SHA and evidence links.

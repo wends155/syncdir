@@ -112,6 +112,36 @@ fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
         .any(|a| right.iter().any(|b| a.starts_with(b) || b.starts_with(a)))
 }
 
+#[cfg(windows)]
+fn fixed_local_drive(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        return false;
+    }
+    let Some(root) = path.ancestors().last() else {
+        return false;
+    };
+    let wide: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide contains the NUL-terminated drive root for this call.
+    unsafe { GetDriveTypeW(wide.as_ptr()) == 3 }
+}
+
+// Only tolerate an unreachable network path for a job that operates
+// entirely on fixed disks. Access denied and ambiguous aliases still fail.
+#[cfg(windows)]
+fn offline_sibling(path: &Path, roots: [&Path; 2], error: &std::io::Error) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(error.raw_os_error(), Some(53 | 64 | 67 | 1231 | 1232))
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..)))
+        && roots.into_iter().all(fixed_local_drive)
+}
+
 fn validate_runtime(job: &Job) -> Result<(), String> {
     // Missing leaves are valid for mirrors, but the nearest existing
     // ancestor must be resolvable before we can prove path isolation.
@@ -128,6 +158,11 @@ fn validate_runtime(job: &Job) -> Result<(), String> {
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                #[cfg(windows)]
+                Err(e) if offline_sibling(path, [&job.source_dir, &job.destination_dir], &e) => {
+                    resolved = true;
+                    break;
+                }
                 Err(e) => return Err(format!("Cannot verify root isolation for {}: {e}", job.id)),
             }
         }
@@ -163,18 +198,7 @@ fn state_dir() -> Result<PathBuf, SyncError> {
     let state = path.join("syncdir");
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetDriveTypeW(root: *const u16) -> u32;
-        }
-        let root = path
-            .ancestors()
-            .last()
-            .ok_or_else(|| SyncError::validation("Missing local drive"))?;
-        let wide: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: root is a NUL-terminated Windows drive root valid for the call.
-        if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+        if !fixed_local_drive(&path) {
             return Err(SyncError::validation(
                 "Backup journal requires a fixed local drive",
             ));
@@ -452,6 +476,24 @@ impl ApplicationConfig {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn independent_local_job_tolerates_offline_unc_but_not_denied_access() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = Path::new(r"\\offline\projects\history");
+        let unreachable = std::io::Error::from_raw_os_error(53);
+        let denied = std::io::Error::from_raw_os_error(5);
+        let roots = [local.path(), local.path()];
+        assert!(offline_sibling(remote, roots, &unreachable));
+        assert!(!offline_sibling(remote, roots, &denied));
+        assert!(!offline_sibling(local.path(), roots, &unreachable));
+        assert!(!offline_sibling(
+            remote,
+            [local.path(), remote],
+            &unreachable
+        ));
+    }
 
     #[test]
     fn mapped_share_and_writer_aliases_cannot_cross_backup_roots() {

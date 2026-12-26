@@ -221,6 +221,76 @@ fn lost_acknowledgement_and_damaged_remote_intent_cannot_publish_again() {
 }
 
 #[test]
+fn direct_receipt_lookup_does_not_authorize_republication_when_listing_is_stale() {
+    for hidden in [
+        "project",
+        "project/interrupted",
+        "project/interrupted/0000000001.json",
+    ] {
+        let (_root, source, destination) = fixture();
+        fs::write(source.join("project.bin"), b"original").unwrap();
+        let spec = spec(&source, &destination);
+        STOP_AFTER_RENAME.with(|stop| stop.set(true));
+        assert!(
+            run(&spec, "owner", "interrupted", true)
+                .unwrap_err()
+                .starts_with("uncertain:")
+        );
+        let pending = destination.join(".syncdir/pending");
+        let receipt = pending.join("project/interrupted/0000000001.json");
+        let prepared: Record = read_record(&receipt).unwrap();
+        let final_path = destination.join(&prepared.final_path);
+        fs::write(source.join("project.bin"), b"changed after rename").unwrap();
+
+        OMIT_DIRECTORY_ENTRY.with(|omit| omit.replace(Some(pending.join(hidden))));
+        let result = run(&spec, "owner", "interrupted", true);
+        OMIT_DIRECTORY_ENTRY.with(|omit| omit.replace(None));
+        let error = result.unwrap_err();
+        assert!(error.starts_with("uncertain:"), "{error}");
+        assert!(!destination.join("2026/December/Project_02").exists());
+        assert!(
+            !destination
+                .join(".syncdir/manifests/project/interrupted.json")
+                .exists()
+        );
+
+        let (recovered, _, _) = run(&spec, "owner", "interrupted", true).unwrap();
+        assert_eq!(recovered, final_path);
+        assert_eq!(
+            fs::read(recovered.join("project.bin")).unwrap(),
+            b"original"
+        );
+    }
+}
+
+#[test]
+fn matching_pending_intent_with_its_directory_still_staged_allows_retry() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"initial").unwrap();
+    let spec = spec(&source, &destination);
+    STOP_AFTER_RENAME.with(|stop| stop.set(true));
+    assert!(run(&spec, "owner", "interrupted", true).is_err());
+    let pending = destination.join(".syncdir/pending/project/interrupted/0000000001.json");
+    let prepared: Record = read_record(&pending).unwrap();
+    let final_path = destination.join(&prepared.final_path);
+    let stage = destination
+        .join(".syncdir/staging/interrupted")
+        .join(&prepared.attempt_id);
+    // Return the fixture's directory to its pre-rename state, retaining its
+    // identity and the two receipts that authorize this path.
+    fs::rename(&final_path, stage).unwrap();
+    fs::write(source.join("project.bin"), b"changed while parked").unwrap();
+
+    let (published, created, _) = run(&spec, "owner", "interrupted", true).unwrap();
+    assert!(created);
+    assert_eq!(published, final_path);
+    assert_eq!(
+        fs::read(published.join("project.bin")).unwrap(),
+        b"changed while parked"
+    );
+}
+
+#[test]
 fn latest_snapshot_uses_commit_order_when_wall_clock_moved_backward() {
     let (_root, source, destination) = fixture();
     fs::write(source.join("project.bin"), b"first contents").unwrap();

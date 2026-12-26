@@ -79,6 +79,8 @@ fn transfer(
         let chunk = &buffer[..read];
         if let Some(output) = output.as_mut() {
             output.write_all(chunk)?;
+            #[cfg(test)]
+            super::crash_at("write");
             account(throttle, read)?;
         }
         hash.update(chunk);
@@ -255,6 +257,8 @@ impl Manifest {
                 Err(error) => return Err(error),
             }
             output.sync_all()?;
+            #[cfg(test)]
+            super::crash_at("flush");
         }
         Ok(())
     }

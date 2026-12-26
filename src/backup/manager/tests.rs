@@ -319,3 +319,104 @@ fn damaged_journal_and_competing_opener_do_not_reset_ownership() {
     assert!(Journal::open(root.path()).is_err());
     assert_eq!(std::fs::read(&db).unwrap(), b"invalid database");
 }
+
+#[test]
+fn journal_and_publication_crash_matrix() {
+    use std::{fs, process::Command};
+    fn project(root: &std::path::Path) -> Job {
+        let mut spec = job("crash");
+        spec.source_dir = root.join("input");
+        spec.destination_dir = root.join("output");
+        spec
+    }
+
+    if std::env::var_os("SYNCDIR_UNIT_CRASH").is_some() {
+        let root = std::env::current_dir().unwrap();
+        assert!(root.join("fixture.marker").is_file());
+        let manager =
+            super::Manager::start(vec![project(&root)], Default::default(), root.join("state"))
+                .unwrap();
+        manager.handle().request("crash", true).unwrap();
+        let start = Instant::now();
+        while manager.handle().latest("crash").is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "{}",
+                manager.handle().status("crash")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("did not terminate at the selected boundary");
+    }
+
+    for boundary in [
+        "before-request",
+        "request",
+        "stage",
+        "write",
+        "flush",
+        "pending",
+        "receipt",
+        "rename",
+        "verified",
+        "committed",
+        "complete",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let spec = project(root.path());
+        let state = root.path().join("state");
+        fs::write(root.path().join("fixture.marker"), []).unwrap();
+        fs::create_dir(&spec.source_dir).unwrap();
+        fs::create_dir(&spec.destination_dir).unwrap();
+        fs::write(spec.source_dir.join("project"), vec![42u8; 400_000]).unwrap();
+        fs::write(spec.destination_dir.join("foreign"), b"preserve").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .current_dir(root.path())
+            .env("SYNCDIR_UNIT_CRASH", boundary)
+            .arg("journal_and_publication_crash_matrix")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(71), "{boundary}");
+        for _ in 0..2 {
+            let manager =
+                super::Manager::start(vec![spec.clone()], Default::default(), state.clone())
+                    .unwrap();
+            let handle = manager.handle();
+            if boundary != "before-request" {
+                let start = Instant::now();
+                while handle.latest("crash").is_none() {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(15),
+                        "{boundary} {}",
+                        handle.status("crash")
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let path = handle.latest("crash").unwrap();
+                assert_eq!(fs::read(path.join("project")).unwrap(), vec![42u8; 400_000]);
+            }
+            drop(manager);
+            assert!(Journal::open(&state).unwrap().pending().unwrap().is_empty());
+            assert_eq!(
+                fs::read(spec.destination_dir.join("foreign")).unwrap(),
+                b"preserve"
+            );
+            let copies = fs::read_dir(&spec.destination_dir)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("input")
+                })
+                .count();
+            assert_eq!(
+                copies,
+                usize::from(boundary != "before-request"),
+                "{boundary}"
+            );
+        }
+    }
+}

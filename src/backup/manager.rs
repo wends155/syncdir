@@ -370,9 +370,14 @@ impl Controller {
             .get(id)
             .filter(|entry| entry.job.enabled)
             .ok_or_else(|| "Backup job is disabled or unknown".to_owned())?;
+
+        #[cfg(test)]
+        snapshot::crash_at("before-request");
         let operation = self
             .journal
             .request(&entry.generation.id, force, Utc::now())?;
+        #[cfg(test)]
+        snapshot::crash_at("request");
         tracing::info!(job_id = %id, operation_id = %operation, force, "Backup request journaled");
         Ok(())
     }
@@ -554,6 +559,8 @@ impl Controller {
                     &outcome,
                     next.as_ref().map(|slot| (work.generation.as_str(), slot)),
                 )?;
+                #[cfg(test)]
+                snapshot::crash_at("complete");
                 tracing::info!(%job_id, %operation_id, created = outcome.1, "Backup journal recorded completion");
                 if let Some(next) = next {
                     entry.generation.next = Some(next);
