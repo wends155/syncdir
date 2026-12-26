@@ -312,3 +312,24 @@ fn cli_already_attached_fills_only_missing_streams() {
         assert_eq!(opens.get(), 1);
     }
 }
+
+#[test]
+fn backup_only_profile_does_not_require_a_mirror() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"
+[[backups]]
+id="project"
+name="Controller"
+source_dir='C:\ABB\Project'
+destination_dir='C:\Backup'
+[backups.schedule]
+frequency="daily"
+time="21:00"
+"#,
+    )
+    .unwrap();
+    assert!(matches!(load_config(&path), Ok(Some(_))));
+}

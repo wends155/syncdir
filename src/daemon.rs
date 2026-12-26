@@ -43,12 +43,27 @@ impl DaemonHandle {
 pub struct DaemonTrayHandler<R: RegistryBackend> {
     config_path: PathBuf,
     log_dir: PathBuf,
-    handle: DaemonHandle,
+    handle: Option<DaemonHandle>,
     registry: R,
     resolver: Arc<dyn crate::net::NetworkResolver>,
 }
 
 impl<R: RegistryBackend> DaemonTrayHandler<R> {
+    pub(crate) fn application(
+        config_path: PathBuf,
+        log_dir: PathBuf,
+        handle: Option<DaemonHandle>,
+        registry: R,
+    ) -> Self {
+        Self {
+            config_path,
+            log_dir,
+            handle,
+            registry,
+            resolver: Arc::new(crate::net::Win32NetworkResolver),
+        }
+    }
+
     /// Create a new tray handler with target config path, log directory, daemon handle, and registry backend.
     ///
     /// Defaults to `Win32NetworkResolver`.
@@ -73,7 +88,7 @@ impl<R: RegistryBackend> DaemonTrayHandler<R> {
         Self {
             config_path,
             log_dir,
-            handle,
+            handle: Some(handle),
             registry,
             resolver,
         }
@@ -82,14 +97,14 @@ impl<R: RegistryBackend> DaemonTrayHandler<R> {
 
 impl<R: RegistryBackend + Send + Sync + 'static> TrayActionHandler for DaemonTrayHandler<R> {
     fn on_sync_now(&self) -> Result<(), SyncError> {
-        self.handle.trigger_full_scan()
+        self.handle
+            .as_ref()
+            .ok_or_else(|| SyncError::validation("Mirror disabled"))?
+            .trigger_full_scan()
     }
 
     fn on_reload_config(&self) -> Result<(), SyncError> {
-        let new_config = Config::load(&self.config_path)?;
-        new_config.validate()?;
-        SyncDaemon::validate_target_loops(&new_config, self.resolver.as_ref())?;
-        Ok(())
+        crate::ApplicationConfig::load(&self.config_path)?.validate_with(self.resolver.as_ref())
     }
 
     fn on_toggle_startup(&self, enable: bool) -> Result<bool, SyncError> {

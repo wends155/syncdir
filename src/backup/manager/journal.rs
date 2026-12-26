@@ -1,0 +1,537 @@
+//! Local operation journal. Each transaction ends before the worker touches a destination.
+
+use super::super::Job;
+use super::calendar::{Calendar, Slot};
+use super::{Outcome, REQUEST_CAPACITY, new_id};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+const APPLICATION_ID: i32 = 0x5344424b;
+const VERSION: i32 = 1;
+
+pub(super) struct Journal {
+    connection: Connection,
+    pub owner: String,
+    _lock: File,
+}
+
+pub(super) struct Generation {
+    pub id: String,
+    pub calendar: Calendar,
+    pub next: Option<Slot>,
+}
+
+pub(super) struct Pending {
+    pub id: String,
+    pub job_id: String,
+    pub force: bool,
+    pub slot: Option<Slot>,
+    pub retry_at: Option<DateTime<Utc>>,
+    pub failures: u32,
+    pub error: Option<String>,
+}
+
+pub(super) struct History {
+    pub last_check: DateTime<Utc>,
+    pub last_snapshot: Option<DateTime<Utc>>,
+    pub latest: PathBuf,
+    pub warning: String,
+}
+
+impl Journal {
+    pub(super) fn open(directory: &Path) -> Result<Self, String> {
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("Prepare backup state directory: {error}"))?;
+        let lock_path = directory.join("backup_state.lock");
+        regular_file(&lock_path)?;
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let lock = options
+            .open(lock_path)
+            .map_err(|error| format!("Open backup journal lock: {error}"))?;
+        let metadata = lock
+            .metadata()
+            .map_err(|error| format!("Inspect backup journal lock: {error}"))?;
+        check_file(&metadata)?;
+        lock.try_lock()
+            .map_err(|error| format!("Lock backup journal: {error}"))?;
+        for companion in [
+            "backup_state.db-journal",
+            "backup_state.db-wal",
+            "backup_state.db-shm",
+        ] {
+            regular_file(&directory.join(companion))?;
+        }
+        let path = directory.join("backup_state.db");
+        let exists = regular_file(&path)?;
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
+            .map_err(db)?;
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(db)?;
+        let application_id: i32 = connection
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .map_err(db)?;
+        let tables: i64 = connection
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(db)?;
+        if !exists && version == 0 && application_id == 0 && tables == 0 {
+            initialize(&mut connection)?;
+        } else if version != VERSION || application_id != APPLICATION_ID {
+            return Err("Backup journal has an unsupported format".into());
+        }
+        let check: String = connection
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(db)?;
+        if check != "ok" {
+            return Err("Backup journal is damaged and requires recovery".into());
+        }
+        let owner: String = connection
+            .query_row("SELECT id FROM workstation", [], |row| row.get(0))
+            .map_err(db)?;
+        uuid::Uuid::parse_str(&owner)
+            .map_err(|_| "Invalid backup journal workstation identity".to_owned())?;
+        connection
+            .execute(
+                "UPDATE attempts SET finished = ?1 WHERE finished IS NULL",
+                [Utc::now().timestamp()],
+            )
+            .map_err(db)?;
+        Ok(Self {
+            connection,
+            owner,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn configure(
+        &mut self,
+        jobs: &[Job],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Generation>, String> {
+        let tx = self.connection.transaction().map_err(db)?;
+        let configured: Vec<_> = jobs.iter().map(|job| job.id.to_ascii_lowercase()).collect();
+        let mut active = tx
+            .prepare("SELECT job_id FROM generations WHERE active = 1")
+            .map_err(db)?;
+        let existing = active
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        drop(active);
+        for id in existing {
+            if !configured.contains(&id) {
+                tx.execute(
+                    "UPDATE generations SET active = 0 WHERE job_id = ?1 AND active = 1",
+                    [&id],
+                )
+                .map_err(db)?;
+            }
+        }
+        let generations = jobs.iter().zip(configured).map(|(job, id)| {
+            let calendar = Calendar::parse(&job.schedule)?;
+            let uses_name = job.folder_pattern.contains("{job_name}");
+            let configuration = serde_json::to_string(&(
+                &job.source_dir, &job.destination_dir, job.enabled, &job.folder_pattern,
+                job.skip_unchanged, &job.schedule, uses_name.then_some(&job.name),
+            )).map_err(|error| format!("Encode backup job: {error}"))?;
+            let active: Option<(String, String, Option<Slot>)> = tx.query_row(
+                "SELECT id, configuration, next_civil, next_utc, next_offset FROM generations WHERE job_id = ?1 AND active = 1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, read_slot(row, 2)?)),
+            ).optional().map_err(db)?;
+            if let Some((id, previous, next)) = active
+                && previous == configuration
+            {
+                return Ok(Generation { id, calendar, next });
+            }
+            tx.execute("UPDATE generations SET active = 0 WHERE job_id = ?1 AND active = 1", [&id]).map_err(db)?;
+            let generation = new_id();
+            let next = job.enabled.then(|| calendar.next(&Local, now, None)).transpose()?;
+            tx.execute(
+                "INSERT INTO generations(id, job_id, configuration, active) VALUES (?1, ?2, ?3, 1)",
+                params![generation, id, configuration],
+            ).map_err(db)?;
+            if let Some(slot) = next {
+                write_next(&tx, &generation, &slot)?;
+            }
+            Ok(Generation { id: generation, calendar, next })
+        }).collect::<Result<Vec<_>, String>>()?;
+        tx.commit().map_err(db)?;
+        Ok(generations)
+    }
+
+    pub(super) fn bind_destination(&mut self, path: &Path, identity: &str) -> Result<(), String> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| "Invalid backup destination path encoding".to_owned())?;
+        let key = if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path.to_owned()
+        };
+        let tx = self.connection.transaction().map_err(db)?;
+        tx.execute(
+            "INSERT INTO destinations(path, identity) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
+            params![key, identity],
+        )
+        .map_err(db)?;
+        let recorded: String = tx
+            .query_row(
+                "SELECT identity FROM destinations WHERE path = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        if recorded != identity {
+            return Err(
+                "blocked: Backup destination identity changed and requires recovery".into(),
+            );
+        }
+        tx.commit().map_err(db)
+    }
+
+    pub(super) fn set_next(&self, generation: &str, slot: &Slot) -> Result<(), String> {
+        write_next(&self.connection, generation, slot)
+    }
+
+    pub(super) fn request(
+        &mut self,
+        generation: &str,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Result<String, String> {
+        let tx = self.connection.transaction().map_err(db)?;
+        let queued: usize = tx
+            .query_row(
+                "SELECT count(*) FROM requests r JOIN generations g ON r.generation = g.id
+             LEFT JOIN completions c ON c.operation = r.id LEFT JOIN slots s ON s.operation = r.id
+             WHERE g.active = 1 AND c.operation IS NULL AND s.operation IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        if queued >= REQUEST_CAPACITY {
+            return Err("Backup request queue is full".into());
+        }
+        let operation = insert_request(&tx, generation, force, now)?;
+        tx.commit().map_err(db)?;
+        Ok(operation)
+    }
+
+    pub(super) fn enqueue_slot(
+        &mut self,
+        generation: &str,
+        slot: &Slot,
+        now: DateTime<Utc>,
+    ) -> Result<String, String> {
+        let tx = self.connection.transaction().map_err(db)?;
+        let civil = encode_civil(slot.civil);
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT operation FROM slots WHERE generation = ?1 AND due_civil = ?2",
+                params![generation, civil],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        let operation = insert_request(&tx, generation, false, now)?;
+        tx.execute(
+            "INSERT INTO slots(generation, due_civil, due_utc, due_offset, operation) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![generation, civil, slot.utc.timestamp(), slot.offset_seconds, operation],
+        ).map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(operation)
+    }
+
+    pub(super) fn pending(&self) -> Result<Vec<Pending>, String> {
+        let mut query = self.connection.prepare(
+            "SELECT r.id, g.job_id, r.force, s.due_civil, s.due_utc, s.due_offset, r.retry_at,
+                    (SELECT count(*) FROM attempts a WHERE a.operation = r.id AND a.error IS NOT NULL),
+                    r.error
+             FROM requests r JOIN generations g ON r.generation = g.id
+             LEFT JOIN completions c ON c.operation = r.id LEFT JOIN slots s ON s.operation = r.id
+             WHERE g.active = 1 AND c.operation IS NULL ORDER BY r.seq",
+        ).map_err(db)?;
+        query
+            .query_map([], |row| {
+                Ok(Pending {
+                    id: row.get(0)?,
+                    job_id: row.get(1)?,
+                    force: row.get(2)?,
+                    slot: read_slot(row, 3)?,
+                    retry_at: read_timestamp(row, 6)?,
+                    failures: row.get(7)?,
+                    error: row.get(8)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)
+    }
+
+    pub(super) fn parked(&self, id: &str) -> Result<usize, String> {
+        self.connection
+            .query_row(
+                "SELECT count(*) FROM requests r JOIN generations g ON r.generation = g.id
+             LEFT JOIN completions c ON c.operation = r.id
+             WHERE g.job_id = ?1 AND g.active = 0 AND c.operation IS NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+
+    pub(super) fn history(&self, generation: &str) -> Result<Option<History>, String> {
+        self.connection
+            .query_row(
+                "SELECT c.checked_at, c.path, c.warning,
+                (SELECT c2.checked_at FROM completions c2 JOIN requests r2 ON r2.id = c2.operation
+                 WHERE r2.generation = r.generation AND c2.created = 1 ORDER BY c2.seq DESC LIMIT 1)
+             FROM completions c JOIN requests r ON r.id = c.operation
+             WHERE r.generation = ?1 ORDER BY c.seq DESC LIMIT 1",
+                [generation],
+                |row| {
+                    Ok(History {
+                        last_check: read_timestamp(row, 0)?.ok_or(rusqlite::Error::InvalidQuery)?,
+                        latest: PathBuf::from(row.get::<_, String>(1)?),
+                        warning: row.get(2)?,
+                        last_snapshot: read_timestamp(row, 3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    pub(super) fn begin_attempt(
+        &self,
+        operation: &str,
+        now: DateTime<Utc>,
+    ) -> Result<String, String> {
+        let attempt = new_id();
+        self.connection
+            .execute(
+                "INSERT INTO attempts(id, operation, started) VALUES (?1, ?2, ?3)",
+                params![attempt, operation, now.timestamp()],
+            )
+            .map_err(db)?;
+        Ok(attempt)
+    }
+
+    pub(super) fn interrupt(
+        &mut self,
+        operation: &str,
+        attempt: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let tx = self.connection.transaction().map_err(db)?;
+        finish_attempt(&tx, operation, attempt, now, None)?;
+        tx.commit().map_err(db)
+    }
+
+    pub(super) fn fail(
+        &mut self,
+        operation: &str,
+        attempt: &str,
+        now: DateTime<Utc>,
+        retry_at: Option<DateTime<Utc>>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let tx = self.connection.transaction().map_err(db)?;
+        finish_attempt(&tx, operation, attempt, now, error)?;
+        tx.execute(
+            "UPDATE requests SET retry_at = ?2, error = ?3 WHERE id = ?1",
+            params![operation, retry_at.map(|time| time.timestamp()), error],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        operation: &str,
+        attempt: &str,
+        now: DateTime<Utc>,
+        outcome: &Outcome,
+        next: Option<(&str, &Slot)>,
+    ) -> Result<(), String> {
+        let path = outcome
+            .0
+            .to_str()
+            .ok_or_else(|| "Backup path cannot be represented in the journal".to_owned())?;
+        let tx = self.connection.transaction().map_err(db)?;
+        finish_attempt(&tx, operation, attempt, now, None)?;
+        tx.execute(
+            "INSERT INTO completions(operation, checked_at, path, created, warning) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![operation, now.timestamp(), path, outcome.1, outcome.2],
+        ).map_err(db)?;
+        if let Some((generation, slot)) = next {
+            write_next(&tx, generation, slot)?;
+        }
+        tx.commit().map_err(db)
+    }
+}
+
+fn initialize(connection: &mut Connection) -> Result<(), String> {
+    let tx = connection.transaction().map_err(db)?;
+    tx.execute_batch(
+        "CREATE TABLE workstation(id TEXT NOT NULL PRIMARY KEY);
+         CREATE TABLE destinations(path TEXT NOT NULL PRIMARY KEY, identity TEXT NOT NULL);
+         CREATE TABLE generations(
+             id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, configuration TEXT NOT NULL,
+             active INTEGER NOT NULL CHECK(active IN (0,1)), next_civil TEXT, next_utc INTEGER, next_offset INTEGER
+         );
+         CREATE UNIQUE INDEX active_generation ON generations(job_id) WHERE active = 1;
+         CREATE TABLE requests(
+             seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, generation TEXT NOT NULL REFERENCES generations(id),
+             accepted INTEGER NOT NULL, force INTEGER NOT NULL CHECK(force IN (0,1)), retry_at INTEGER, error TEXT
+         );
+         CREATE INDEX request_generation ON requests(generation);
+         CREATE TABLE slots(
+             generation TEXT NOT NULL REFERENCES generations(id), due_civil TEXT NOT NULL,
+             due_utc INTEGER NOT NULL, due_offset INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE REFERENCES requests(id),
+             PRIMARY KEY(generation, due_civil)
+         );
+         CREATE TABLE attempts(
+             id TEXT NOT NULL PRIMARY KEY, operation TEXT NOT NULL REFERENCES requests(id), started INTEGER NOT NULL,
+             finished INTEGER, error TEXT
+         );
+         CREATE UNIQUE INDEX running_attempt ON attempts(operation) WHERE finished IS NULL;
+         CREATE INDEX attempt_operation ON attempts(operation);
+         CREATE TABLE completions(
+             seq INTEGER PRIMARY KEY, operation TEXT NOT NULL UNIQUE REFERENCES requests(id),
+             checked_at INTEGER NOT NULL, path TEXT NOT NULL, created INTEGER NOT NULL CHECK(created IN (0,1)),
+             warning TEXT NOT NULL
+         );",
+    ).map_err(db)?;
+    tx.execute("INSERT INTO workstation(id) VALUES (?1)", [new_id()])
+        .map_err(db)?;
+    tx.pragma_update(None, "user_version", VERSION)
+        .map_err(db)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)
+        .map_err(db)?;
+    tx.commit().map_err(db)
+}
+
+fn insert_request(
+    tx: &Transaction<'_>,
+    generation: &str,
+    force: bool,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
+    let operation = new_id();
+    tx.execute(
+        "INSERT INTO requests(id, generation, force, accepted) VALUES (?1, ?2, ?3, ?4)",
+        params![operation, generation, force, now.timestamp()],
+    )
+    .map_err(db)?;
+    Ok(operation)
+}
+
+fn finish_attempt(
+    tx: &Transaction<'_>,
+    operation: &str,
+    attempt: &str,
+    now: DateTime<Utc>,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let changed = tx.execute(
+        "UPDATE attempts SET finished = ?3, error = ?4 WHERE operation = ?1 AND id = ?2 AND finished IS NULL",
+        params![operation, attempt, now.timestamp(), error],
+    ).map_err(db)?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err("Backup journal lost the active attempt".into())
+    }
+}
+
+fn write_next(connection: &Connection, generation: &str, slot: &Slot) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE generations SET next_civil = ?2, next_utc = ?3, next_offset = ?4 WHERE id = ?1",
+            params![
+                generation,
+                encode_civil(slot.civil),
+                slot.utc.timestamp(),
+                slot.offset_seconds
+            ],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
+fn encode_civil(civil: NaiveDateTime) -> String {
+    civil.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn read_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| DateTime::from_timestamp(value, 0).ok_or(rusqlite::Error::InvalidQuery))
+        .transpose()
+}
+
+fn read_slot(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Slot>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|value| {
+            let civil = NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S")
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let utc = read_timestamp(row, index + 1)?.ok_or(rusqlite::Error::InvalidQuery)?;
+            let offset_seconds = row.get(index + 2)?;
+            Ok(Slot {
+                civil,
+                utc,
+                offset_seconds,
+            })
+        })
+        .transpose()
+}
+
+pub(super) fn regular_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            check_file(&metadata)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Inspect backup journal file: {error}")),
+    }
+}
+
+fn check_file(metadata: &fs::Metadata) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Backup journal files cannot use reparse points".into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err("Backup journal path does not identify a regular file".into());
+    }
+    Ok(())
+}
+
+fn db(error: rusqlite::Error) -> String {
+    format!("Backup journal: {error}")
+}

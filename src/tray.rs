@@ -1,3 +1,5 @@
+mod backups;
+type BackupSession = (Vec<crate::backup::Job>, crate::backup::manager::Manager);
 pub(crate) mod assets;
 pub(crate) use assets::{generate_default_icon, get_cached_icon};
 
@@ -465,6 +467,7 @@ pub(crate) struct TrayMenuIds {
 
 /// Encapsulates tray icon menus, event dispatching, and UI state synchronization.
 pub struct TrayController<H: TrayActionHandler + ?Sized> {
+    backups: Option<backups::BackupMenu>,
     tray_icon: tray_icon::TrayIcon,
     menu_ids: TrayMenuIds,
     startup_toggle: CheckMenuItem,
@@ -485,6 +488,16 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
         destinations: Vec<DestinationState>,
         handler: Arc<H>,
         exit_reason: Rc<Cell<TrayExitReason>>,
+    ) -> Result<Self, SyncError> {
+        Self::with_backups(event_loop, destinations, handler, exit_reason, None)
+    }
+
+    fn with_backups(
+        event_loop: &winit::event_loop::EventLoop<UserEvent>,
+        destinations: Vec<DestinationState>,
+        handler: Arc<H>,
+        exit_reason: Rc<Cell<TrayExitReason>>,
+        session: Option<BackupSession>,
     ) -> Result<Self, SyncError> {
         let open_config = MenuItem::new("Open Config", true, None);
         let reload_config = MenuItem::new("Reload Config", true, None);
@@ -511,8 +524,13 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
             .map_err(|e| SyncError::tray_with_source("Failed to append menu item", e))?;
         menu.append(&view_logs)
             .map_err(|e| SyncError::tray_with_source("Failed to append menu item", e))?;
-        menu.append(&sync_now)
-            .map_err(|e| SyncError::tray_with_source("Failed to append menu item", e))?;
+        if session.is_none() || !destinations.is_empty() {
+            menu.append(&sync_now)
+                .map_err(|e| SyncError::tray_with_source("Failed to append menu item", e))?;
+        }
+        let backups = session
+            .map(|(jobs, manager)| backups::BackupMenu::attach(&menu, jobs, manager))
+            .transpose()?;
         menu.append(&startup_toggle)
             .map_err(|e| SyncError::tray_with_source("Failed to append menu item", e))?;
 
@@ -579,6 +597,7 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
         let is_reloading = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         Ok(Self {
+            backups,
             tray_icon,
             menu_ids,
             startup_toggle,
@@ -599,9 +618,16 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
         menu_event: MenuEvent,
         elwt: &winit::event_loop::EventLoopWindowTarget<UserEvent>,
     ) {
+        if self
+            .backups
+            .as_ref()
+            .is_some_and(backups::BackupMenu::stopping)
+        {
+            return;
+        }
         if menu_event.id == self.menu_ids.exit_id {
             MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
-            elwt.exit();
+            self.begin_exit(elwt);
         } else if menu_event.id == self.menu_ids.sync_now_id {
             if let Err(e) = self.handler.on_sync_now() {
                 tracing::error!(error = %e, "Manual sync failed");
@@ -680,6 +706,16 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
             }
         } else if menu_event.id == self.menu_ids.about_id {
             show_about_dialog();
+        } else if let Some(b) = &self.backups {
+            b.dispatch(&menu_event.id);
+        }
+    }
+
+    fn begin_exit(&mut self, elwt: &winit::event_loop::EventLoopWindowTarget<UserEvent>) {
+        if let Some(b) = &mut self.backups {
+            b.stop();
+        } else {
+            elwt.exit();
         }
     }
 
@@ -689,13 +725,20 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
         res: Result<(), SyncError>,
         elwt: &winit::event_loop::EventLoopWindowTarget<UserEvent>,
     ) {
+        if self
+            .backups
+            .as_ref()
+            .is_some_and(backups::BackupMenu::stopping)
+        {
+            return;
+        }
         complete_config_reload(
             res,
             || {
                 tracing::info!("Configuration validated successfully. Restarting daemon...");
                 MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
                 self.exit_reason.set(TrayExitReason::Restart);
-                elwt.exit();
+                self.begin_exit(elwt);
             },
             |message| show_error_dialog("Config Reload Error", message),
         );
@@ -739,8 +782,14 @@ impl<H: TrayActionHandler + ?Sized> TrayController<H> {
 
     /// Re-render the tray icon and update its hover tooltip.
     pub fn repaint(&mut self) {
-        let status = self.state.overall_status();
-        let new_tooltip = self.state.tooltip_text();
+        let (status, new_tooltip) = if self.backups.is_some() && self.destinations.is_empty() {
+            (
+                EngineStatus::Healthy,
+                "syncdir — Scheduled backups".to_string(),
+            )
+        } else {
+            (self.state.overall_status(), self.state.tooltip_text())
+        };
         if let Err(e) = self.tray_icon.set_tooltip(Some(&new_tooltip)) {
             tracing::warn!(error = %e, "Failed to update tray tooltip");
         }
@@ -827,15 +876,44 @@ pub fn run_tray<H: TrayActionHandler + ?Sized>(
     destinations: Vec<DestinationState>,
     handler: Arc<H>,
 ) -> Result<TrayExitReason, SyncError> {
+    run_session(event_loop, destinations, handler, None)
+}
+
+fn run_session<H: TrayActionHandler + ?Sized>(
+    event_loop: winit::event_loop::EventLoop<UserEvent>,
+    destinations: Vec<DestinationState>,
+    handler: Arc<H>,
+    session: Option<BackupSession>,
+) -> Result<TrayExitReason, SyncError> {
     let exit_reason = Rc::new(Cell::new(TrayExitReason::UserExit));
-    let mut controller =
-        TrayController::new(&event_loop, destinations, handler, exit_reason.clone())?;
+    let mut controller = TrayController::with_backups(
+        &event_loop,
+        destinations,
+        handler,
+        exit_reason.clone(),
+        session,
+    )?;
 
     controller.repaint();
+    let mut refresh = std::time::Instant::now();
 
     event_loop
         .run(move |event, elwt| {
-            elwt.set_control_flow(ControlFlow::Wait);
+            if let Some(b) = &controller.backups {
+                if b.stopping() && b.finished() {
+                    elwt.exit();
+                    return;
+                }
+                if std::time::Instant::now() >= refresh {
+                    if !b.stopping() {
+                        b.refresh();
+                    }
+                    refresh = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                }
+                elwt.set_control_flow(ControlFlow::WaitUntil(refresh));
+            } else {
+                elwt.set_control_flow(ControlFlow::Wait);
+            }
 
             match event {
                 Event::UserEvent(UserEvent::Menu(menu_event)) => {
@@ -878,6 +956,15 @@ impl TrayEventLoop {
     /// Create an event proxy for dispatching events from background threads.
     pub fn create_proxy(&self) -> winit::event_loop::EventLoopProxy<UserEvent> {
         self.inner.create_proxy()
+    }
+
+    pub(crate) fn run_application<H: TrayActionHandler + ?Sized>(
+        self,
+        destinations: Vec<DestinationState>,
+        handler: Arc<H>,
+        session: Option<BackupSession>,
+    ) -> Result<TrayExitReason, SyncError> {
+        run_session(self.inner, destinations, handler, session)
     }
 
     /// Run the tray event loop, blocking the main thread.

@@ -1,0 +1,246 @@
+use super::calendar::Calendar;
+use super::{Journal, Limiter, REQUEST_CAPACITY, retry_delay};
+use crate::backup::{Job, Schedule};
+use chrono::{
+    Duration as CalendarDuration, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset,
+    TimeZone, Utc,
+};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn job(id: &str) -> Job {
+    Job {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        source_dir: PathBuf::from("source"),
+        destination_dir: PathBuf::from("destination"),
+        folder_pattern: "{source_name}".into(),
+        skip_unchanged: true,
+        protected: Vec::new(),
+        writers: Vec::new(),
+        schedule: Schedule {
+            frequency: "daily".into(),
+            time: "02:30".into(),
+            day_of_week: None,
+            day_of_month: None,
+        },
+    }
+}
+
+fn utc(year: i32, month: u32, day: u32, hour: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, hour, 0, 0).unwrap()
+}
+
+#[test]
+fn monthly_clamps_without_drifting_and_never_replays_consumed_days() {
+    let mut job = job("grinder");
+    job.schedule.frequency = "monthly".into();
+    job.schedule.day_of_month = Some(31);
+    let calendar = Calendar::parse(&job.schedule).unwrap();
+    let february = calendar.next(&Utc, utc(2028, 2, 1, 0), None).unwrap();
+    assert_eq!(
+        february.civil.date(),
+        NaiveDate::from_ymd_opt(2028, 2, 29).unwrap()
+    );
+    let march = calendar
+        .next(&Utc, utc(2028, 2, 1, 0), Some(february.civil))
+        .unwrap();
+    assert_eq!(
+        march.civil.date(),
+        NaiveDate::from_ymd_opt(2028, 3, 31).unwrap()
+    );
+}
+
+#[derive(Clone, Debug)]
+struct TransitionZone;
+
+impl TimeZone for TransitionZone {
+    type Offset = FixedOffset;
+
+    fn from_offset(_: &FixedOffset) -> Self {
+        Self
+    }
+
+    fn offset_from_local_date(&self, date: &NaiveDate) -> LocalResult<FixedOffset> {
+        self.offset_from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+    }
+
+    fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+        let spring = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+        let fall = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(2, 0, 0)
+            .unwrap();
+        let hour = CalendarDuration::hours(1);
+        let standard = FixedOffset::west_opt(6 * 3600).unwrap();
+        let summer = FixedOffset::west_opt(5 * 3600).unwrap();
+        match *local {
+            value if value < spring => LocalResult::Single(standard),
+            value if value < spring + hour => LocalResult::None,
+            value if value < fall => LocalResult::Single(summer),
+            value if value < fall + hour => LocalResult::Ambiguous(summer, standard),
+            _ => LocalResult::Single(standard),
+        }
+    }
+
+    fn offset_from_utc_date(&self, date: &NaiveDate) -> FixedOffset {
+        self.offset_from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+    }
+
+    fn offset_from_utc_datetime(&self, instant: &NaiveDateTime) -> FixedOffset {
+        let spring = utc(2026, 3, 8, 8).naive_utc();
+        let fall = utc(2026, 11, 1, 8).naive_utc();
+        FixedOffset::west_opt(if (spring..fall).contains(instant) {
+            5 * 3600
+        } else {
+            6 * 3600
+        })
+        .unwrap()
+        .fix()
+    }
+}
+
+#[test]
+fn daily_slot_handles_dst_gap_fold_and_timezone_change() {
+    let calendar = Calendar::parse(&job("mill").schedule).unwrap();
+    let spring = calendar
+        .next(&TransitionZone, utc(2026, 3, 8, 6), None)
+        .unwrap();
+    assert_eq!(spring.utc, utc(2026, 3, 8, 8));
+    let fall = calendar
+        .next(&TransitionZone, utc(2026, 11, 1, 6), None)
+        .unwrap();
+    assert_eq!(
+        fall.utc,
+        utc(2026, 11, 1, 7) + CalendarDuration::minutes(30)
+    );
+    let later = calendar
+        .next(&TransitionZone, fall.utc + CalendarDuration::hours(1), None)
+        .unwrap();
+    assert_eq!(
+        later.civil.date(),
+        NaiveDate::from_ymd_opt(2026, 11, 2).unwrap()
+    );
+    assert_ne!(calendar.resolve(&Utc, fall.civil).unwrap().utc, fall.utc);
+}
+
+#[test]
+fn journal_restarts_unfinished_operations_and_parks_changed_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let now = utc(2026, 12, 1, 0);
+    let mut job = job("mill");
+    let mut journal = Journal::open(root.path()).unwrap();
+    let owner = journal.owner.clone();
+    let generation = journal.configure(&[job.clone()], now).unwrap().remove(0);
+    let operation = journal.request(&generation.id, true, now).unwrap();
+    let initial_attempt = journal.begin_attempt(&operation, now).unwrap();
+    drop(journal);
+
+    let mut journal = Journal::open(root.path()).unwrap();
+    assert_eq!(journal.owner, owner);
+    job.name = "Renamed mill".into();
+    assert_eq!(
+        journal.configure(&[job.clone()], now).unwrap()[0].id,
+        generation.id
+    );
+    let pending = journal.pending().unwrap();
+    assert_eq!(pending[0].id, operation);
+    assert!(pending[0].force);
+    let retry = journal.begin_attempt(&operation, now).unwrap();
+    assert_ne!(retry, initial_attempt);
+
+    job.destination_dir.push("changed");
+    assert_ne!(journal.configure(&[job], now).unwrap()[0].id, generation.id);
+    assert!(journal.pending().unwrap().is_empty());
+    assert_eq!(journal.parked("mill").unwrap(), 1);
+}
+
+#[test]
+fn queue_capacity_and_force_requests_are_durable() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(root.path()).unwrap();
+    let now = utc(2026, 12, 1, 0);
+    let generations = journal.configure(&[job("mill")], now).unwrap();
+    let generation = &generations[0];
+    for index in 0..REQUEST_CAPACITY {
+        journal
+            .request(&generation.id, index % 2 == 0, now)
+            .unwrap();
+    }
+    assert!(journal.request(&generation.id, true, now).is_err());
+    let pending = journal.pending().unwrap();
+    assert_eq!(pending.len(), REQUEST_CAPACITY);
+    assert!(pending[0].force);
+    assert!(!pending[1].force);
+
+    let due = generation.next.as_ref().unwrap();
+    let slot = journal.enqueue_slot(&generation.id, due, now).unwrap();
+    assert_eq!(
+        journal.enqueue_slot(&generation.id, due, now).unwrap(),
+        slot
+    );
+    assert_eq!(journal.pending().unwrap().len(), REQUEST_CAPACITY + 1);
+}
+
+#[test]
+fn retry_and_bandwidth_are_bounded_and_monotonic() {
+    let delays: Vec<_> = (1..=5)
+        .map(|attempt| retry_delay(attempt, 15).as_secs())
+        .collect();
+    assert_eq!(delays, vec![30, 120, 300, 900, 900]);
+
+    let start = Instant::now();
+    let mut limiter = Limiter::new(8, start);
+    assert_eq!(limiter.charge(1_000_000, start), Duration::from_millis(750));
+    assert_eq!(
+        limiter.charge(500_000, start + Duration::from_millis(750)),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        limiter.charge(500_000, start + Duration::from_secs(10)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        Limiter::new(0, start).charge(1_000_000, start),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn local_destination_binding_survives_restart_and_rejects_remap() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = PathBuf::from("configured destination");
+    let mut journal = Journal::open(root.path()).unwrap();
+    journal.bind_destination(&destination, "server-a").unwrap();
+    assert!(Journal::open(root.path()).is_err());
+    drop(journal);
+
+    let mut journal = Journal::open(root.path()).unwrap();
+    assert!(journal.bind_destination(&destination, "server-b").is_err());
+    journal.bind_destination(&destination, "server-a").unwrap();
+}
+
+#[test]
+fn disabled_period_is_not_replayed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(root.path()).unwrap();
+    let job = job("mill");
+    let december = utc(2026, 12, 1, 0);
+    let original = journal
+        .configure(std::slice::from_ref(&job), december)
+        .unwrap()
+        .remove(0);
+    drop(journal);
+    super::deactivate_existing(root.path()).unwrap();
+
+    let mut journal = Journal::open(root.path()).unwrap();
+    let january = utc(2027, 1, 10, 0);
+    let restarted = journal.configure(&[job], january).unwrap().remove(0);
+    assert_ne!(original.id, restarted.id);
+    assert!(january < restarted.next.unwrap().utc);
+    assert!(journal.pending().unwrap().is_empty());
+}

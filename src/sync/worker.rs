@@ -594,6 +594,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                                 target_index = target_index + 1,
                                 "Triggering catch-up full scan following destination reconnect."
                             );
+                            let _mirror_work = crate::backup::MirrorWork::begin();
                             match engine.run_cancellable_full_scan(reachability.active_dest(), &cancellation) {
                                 Ok(ScanOutcome::DestinationUnreachable) => {
                                     tracing::warn!(
@@ -651,6 +652,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                         }
                         SyncCommand::TriggerFullScan => {
                             if source_connectivity.is_online() {
+                                let _mirror_work = crate::backup::MirrorWork::begin();
                                 match engine.run_cancellable_full_scan(reachability.active_dest(), &cancellation) {
                                     Ok(ScanOutcome::Success { synced }) => {
                                         tracing::info!(synced, "Full scan completed successfully");
@@ -698,6 +700,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                 // Periodic archive pruning if destination is online
                 if reachability.is_dest_online() && state.should_prune_archive(now) {
                     state.record_prune(now);
+                    let _mirror_work = crate::backup::MirrorWork::begin();
                     let _ = engine.prune_archive(reachability.active_dest());
                 }
 
@@ -720,6 +723,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                             continue;
                         }
 
+                        let _mirror_work = crate::backup::MirrorWork::begin();
                         match engine.sync_file_to_dest_buffered(
                             &path,
                             reachability.active_dest(),
@@ -821,6 +825,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                             continue;
                         }
 
+                        let _mirror_work = crate::backup::MirrorWork::begin();
                         match engine.delete_file_from_dest(&path, reachability.active_dest()) {
                             Ok(()) => {
                                 state.reset_failure(&path);
@@ -883,6 +888,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                     && source_connectivity.is_online()
                     && reachability.is_dest_online()
                 {
+                    let _mirror_work = crate::backup::MirrorWork::begin();
                     let result = engine.run_verification_scan(reachability.active_dest(), &cancellation);
                     let success = matches!(result, Ok(ScanOutcome::Success { .. }));
                     match result {
@@ -910,6 +916,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                         target_index = target_index + 1,
                         "Triggering catch-up full scan following queue overflow recovery or eviction"
                     );
+                    let _mirror_work = crate::backup::MirrorWork::begin();
                     match engine.run_cancellable_full_scan(reachability.active_dest(), &cancellation) {
                         Ok(ScanOutcome::Success { .. })
                         | Ok(ScanOutcome::PartialFailure { .. }) => {

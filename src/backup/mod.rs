@@ -34,6 +34,8 @@ pub(crate) struct Job {
     schedule: Schedule,
     #[serde(skip)]
     protected: Vec<PathBuf>,
+    #[serde(skip)]
+    writers: Vec<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -45,7 +47,7 @@ fn pattern() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Settings {
+pub(crate) struct Settings {
     max_concurrent_jobs: u32,
     bandwidth_limit_mbps: u32,
     retry_interval_minutes: u32,
@@ -111,9 +113,20 @@ fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
 }
 
 fn validate_runtime(job: &Job) -> Result<(), String> {
+    validate_roles(job, &Win32NetworkResolver)
+}
+
+fn validate_roles(job: &Job, resolver: &dyn NetworkResolver) -> Result<(), String> {
+    if job
+        .writers
+        .iter()
+        .any(|p| overlaps(&job.source_dir, p, resolver))
+    {
+        return Err(format!("Unsafe backup source overlap for {}", job.id));
+    }
     if std::iter::once(&job.source_dir)
         .chain(&job.protected)
-        .any(|p| overlaps(&job.destination_dir, p, &Win32NetworkResolver))
+        .any(|p| overlaps(&job.destination_dir, p, resolver))
     {
         return Err(format!("Unsafe backup destination overlap for {}", job.id));
     }
@@ -125,7 +138,38 @@ fn state_dir() -> Result<PathBuf, SyncError> {
         .map(PathBuf::from)
         .filter(|p| absolute(p) && !p.starts_with(r"\\"))
         .ok_or_else(|| SyncError::validation("LOCALAPPDATA must identify local storage"))?;
-    Ok(path.join("syncdir"))
+    let state = path.join("syncdir");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        let root = path
+            .ancestors()
+            .last()
+            .ok_or_else(|| SyncError::validation("Missing local drive"))?;
+        let wide: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: root is a NUL-terminated Windows drive root valid for the call.
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+            return Err(SyncError::validation(
+                "Backup journal requires a fixed local drive",
+            ));
+        }
+        for ancestor in state.ancestors() {
+            match ancestor.symlink_metadata() {
+                Ok(meta) if crate::sync::path_safety::is_reparse_or_symlink_meta(&meta) => {
+                    return Err(SyncError::validation(
+                        "Backup state cannot use a redirected directory",
+                    ));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
+    Ok(state)
 }
 
 impl Job {
@@ -226,14 +270,18 @@ impl ApplicationConfig {
             Some(decode(toml::Value::Table(table))?)
         };
         if !jobs.is_empty() {
-            let mut common = vec![Config::default_app_dir()?, state_dir()?];
+            let mut writers = vec![Config::default_app_dir()?, state_dir()?];
+            if let Some(c) = &sync {
+                writers.extend(c.resolved_dest_dirs());
+            }
+            let mut common = writers.clone();
             if let Some(c) = &sync {
                 common.push(c.source_dir().into());
-                common.extend(c.resolved_dest_dirs());
             }
             common.extend(jobs.iter().map(|j| j.source_dir.clone()));
             let roots: Vec<_> = jobs.iter().map(|j| j.destination_dir.clone()).collect();
             for job in &mut jobs {
+                job.writers = writers.clone();
                 job.protected = common.clone();
                 job.protected
                     .extend(roots.iter().filter(|p| **p != job.destination_dir).cloned());
@@ -272,20 +320,125 @@ impl ApplicationConfig {
         let mut ids = std::collections::HashSet::new();
         for j in &self.jobs {
             j.validate()?;
+            snapshot::validate_pattern(j).map_err(SyncError::validation)?;
             if !ids.insert(j.id.to_ascii_lowercase()) {
                 return Err(SyncError::validation("Duplicate backup id"));
             }
-            validate_runtime(j).map_err(SyncError::validation)?;
-            if let Some(c) = &self.sync
-                && c.resolved_dest_dirs()
-                    .iter()
-                    .any(|d| overlaps(d, &j.source_dir, resolver))
-            {
-                return Err(SyncError::validation(
-                    "A mirror destination overlaps a backup source",
-                ));
-            }
+            validate_roles(j, resolver).map_err(SyncError::validation)?;
         }
         Ok(())
+    }
+}
+
+pub(crate) mod manager;
+mod snapshot;
+
+use crate::{
+    daemon::{DaemonTrayHandler, SyncDaemon},
+    startup::StartupRegistry,
+    sync::{ConnectivityState, SyncStatusObserver},
+    tray::{DestinationState, TrayEventLoop, TrayExitReason},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+static MIRROR_WORK: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct MirrorWork;
+impl MirrorWork {
+    pub(crate) fn begin() -> Self {
+        MIRROR_WORK.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for MirrorWork {
+    fn drop(&mut self) {
+        MIRROR_WORK.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+fn yield_to_sync() {
+    if MIRROR_WORK.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+impl ApplicationConfig {
+    /// Run the configured engines until the tray requests exit or restart.
+    /// The caller retains the instance guard until all writers have stopped.
+    /// # Errors
+    /// Returns an error on invalid configuration, worker initialization or tray failure.
+    pub fn run(
+        self,
+        config_path: PathBuf,
+        app_dir: &Path,
+        tray_loop: TrayEventLoop,
+        observer: Arc<dyn SyncStatusObserver>,
+    ) -> Result<TrayExitReason, SyncError> {
+        self.validate()?;
+        let destinations = self
+            .sync
+            .as_ref()
+            .into_iter()
+            .flat_map(Config::resolved_dest_dirs)
+            .map(|d| DestinationState::new(d, ConnectivityState::Offline))
+            .collect();
+        let daemon = self
+            .sync
+            .map(|cfg| SyncDaemon::start(cfg, app_dir, Some(observer)))
+            .transpose()?;
+        let handler = Arc::new(DaemonTrayHandler::application(
+            config_path,
+            app_dir.join("logs"),
+            daemon.as_ref().map(SyncDaemon::handle),
+            StartupRegistry,
+        ));
+        let jobs: Vec<_> = self.jobs.into_iter().filter(|j| j.enabled).collect();
+        let backups = if jobs.is_empty() {
+            if let Ok(state) = state_dir()
+                && let Err(error) = manager::deactivate_existing(&state)
+            {
+                tracing::warn!(%error,"Could not park previous backup schedules");
+            }
+            None
+        } else {
+            let manager = manager::Manager::start(jobs.clone(), self.settings, state_dir()?)
+                .map_err(SyncError::validation)?;
+            Some((jobs, manager))
+        };
+        let exit = tray_loop.run_application(destinations, handler, backups);
+        if let Some(d) = daemon {
+            d.shutdown();
+        }
+        exit
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_share_and_writer_aliases_cannot_cross_backup_roots() {
+        let mut job: Job = toml::from_str(
+            r#"
+id="abb"
+name="Project"
+source_dir='C:\Engineering'
+destination_dir='Z:\History'
+[schedule]
+frequency="daily"
+time="01:00"
+"#,
+        )
+        .unwrap();
+        let resolver = crate::net::MockNetworkResolver::new();
+        job.protected
+            .push(PathBuf::from(r"\\server\share\history\another"));
+        resolver.set_alternate_path(&job.destination_dir, r"\\SERVER\SHARE\History");
+        assert!(validate_roles(&job, &resolver).is_err());
+        job.protected.clear();
+        job.writers.push(PathBuf::from(r"C:\Engineering\target"));
+        assert!(validate_roles(&job, &resolver).is_err());
     }
 }

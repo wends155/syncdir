@@ -19,12 +19,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use syncdir::ApplicationConfig;
 use syncdir::config::Config;
+#[cfg(test)]
 use syncdir::daemon::{DaemonTrayHandler, SyncDaemon};
 use syncdir::error::SyncError;
 use syncdir::startup::StartupRegistry;
+
 use syncdir::sync::{ConnectivityState, SyncStatusObserver, WatcherState};
-use syncdir::tray::{DestinationState, TrayEventLoop, TrayExitReason};
+use syncdir::tray::{TrayEventLoop, TrayExitReason};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{Builder, Rotation};
 use tracing_subscriber::layer::SubscriberExt;
@@ -93,9 +96,21 @@ verify_writes = true
 
 # The retry interval in seconds when directories are offline.
 retry_interval_seconds = 10
+
+# Optional scheduled backups. Keep all mirror keys above these tables.
+# For backup-only use, remove the mirror settings before enabling this job.
+# [[backups]]
+# id = "project"
+# name = "Project"
+# source_dir = 'C:\Projects\Controller'
+# destination_dir = '\\NAS\Backups'
+# [backups.schedule]
+# frequency = "monthly"
+# day_of_month = 26
+# time = "22:00"
 "#;
 
-fn load_config(path: &Path) -> Result<Option<Config>, StartupNotice> {
+fn load_config(path: &Path) -> Result<Option<ApplicationConfig>, StartupNotice> {
     let read_error = |error| {
         StartupNotice::fatal(
             format!(
@@ -106,7 +121,7 @@ fn load_config(path: &Path) -> Result<Option<Config>, StartupNotice> {
         )
     };
 
-    let config = match Config::load(path) {
+    let config = match ApplicationConfig::load(path) {
         Ok(config) => config,
         Err(SyncError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             match fs::OpenOptions::new()
@@ -127,7 +142,7 @@ fn load_config(path: &Path) -> Result<Option<Config>, StartupNotice> {
                     return Ok(None);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Config::load(path).map_err(read_error)?
+                    ApplicationConfig::load(path).map_err(read_error)?
                 }
                 Err(error) => {
                     return Err(StartupNotice::fatal(
@@ -156,7 +171,7 @@ fn load_config(path: &Path) -> Result<Option<Config>, StartupNotice> {
 }
 
 fn run_daemon(
-    config: Config,
+    config: ApplicationConfig,
     config_path: PathBuf,
     app_dir: &Path,
 ) -> Result<TrayExitReason, SyncError> {
@@ -164,32 +179,8 @@ fn run_daemon(
     let tray_loop = TrayEventLoop::new()?;
     let event_proxy = tray_loop.create_proxy();
 
-    let destinations: Vec<DestinationState> = config
-        .resolved_dest_dirs()
-        .into_iter()
-        .map(|d| DestinationState::new(d, ConnectivityState::Offline))
-        .collect();
-
-    let observer: Arc<dyn SyncStatusObserver> =
-        Arc::new(WinitStatusObserver { proxy: event_proxy });
-
-    // Start daemon orchestrator
-    let daemon = SyncDaemon::start(config, app_dir, Some(observer))?;
-
-    let handler = Arc::new(DaemonTrayHandler::new(
-        config_path,
-        app_dir.join("logs"),
-        daemon.handle(),
-        StartupRegistry,
-    ));
-
-    // Run tray UI (blocks the main thread)
-    tracing::info!("Starting system tray UI loop.");
-    let exit_reason = tray_loop.run(destinations, handler)?;
-
-    daemon.shutdown();
-
-    Ok(exit_reason)
+    let observer = Arc::new(WinitStatusObserver { proxy: event_proxy });
+    config.run(config_path, app_dir, tray_loop, observer)
 }
 
 /// Structure containing OS and environment diagnostic information for troubleshooting.

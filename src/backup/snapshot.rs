@@ -1,0 +1,976 @@
+//! Strict inventory and idempotent, destination-side snapshot publication.
+
+mod manifest;
+mod paths;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+std::thread_local! {
+    static STOP_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+use super::Job;
+use chrono::{DateTime, Local, Utc};
+use manifest::{Manifest, check_cancel};
+use paths::{Directory, Identity};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use uuid::Uuid;
+
+const VERSION: u16 = 1;
+
+struct Spec<'a> {
+    job_id: &'a str,
+    job_name: &'a str,
+    source: &'a Path,
+    destination: &'a Path,
+    pattern: &'a str,
+    skip_unchanged: bool,
+    generation: &'a str,
+    due: Option<DateTime<Utc>>,
+}
+
+impl<'a> Spec<'a> {
+    fn from_job(job: &'a Job, generation: &'a str, due: Option<DateTime<Utc>>) -> Self {
+        Self {
+            job_id: &job.id,
+            job_name: &job.name,
+            source: &job.source_dir,
+            destination: &job.destination_dir,
+            pattern: &job.folder_pattern,
+            skip_unchanged: job.skip_unchanged,
+            generation,
+            due,
+        }
+    }
+}
+
+pub(super) fn validate_pattern(job: &Job) -> Result<(), String> {
+    paths::expand(&Spec::from_job(job, "", None), &Local::now()).map(drop)
+}
+
+pub(super) fn destination_identity(job: &Job) -> Result<String, String> {
+    let pins = paths::ancestors(&job.destination_dir)
+        .map_err(|error| context("open backup destination", error))?;
+    let destination = pins.last().ok_or("blocked: missing destination identity")?;
+    serde_json::to_string(&destination.identity)
+        .map_err(|error| format!("encode destination identity: {error}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute(
+    job: &Job,
+    owner: &str,
+    operation: &str,
+    attempt: &str,
+    generation: &str,
+    destination_id: &str,
+    due: Option<DateTime<Utc>>,
+    force: bool,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<(PathBuf, bool, String), String> {
+    super::validate_runtime(job)?;
+    run(
+        &Spec::from_job(job, generation, due),
+        Request {
+            owner,
+            operation,
+            attempt,
+            destination_id: Some(destination_id),
+            force,
+        },
+        cancel,
+        throttle,
+        || super::validate_runtime(job),
+    )
+}
+
+#[cfg(test)]
+fn execute_snapshot(
+    spec: &Spec<'_>,
+    owner: &str,
+    operation: &str,
+    force: bool,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<(PathBuf, bool, String), String> {
+    let attempt = Uuid::new_v4().to_string();
+    run(
+        spec,
+        Request {
+            owner,
+            operation,
+            attempt: &attempt,
+            destination_id: None,
+            force,
+        },
+        cancel,
+        throttle,
+        || Ok(()),
+    )
+}
+
+struct Request<'a> {
+    owner: &'a str,
+    operation: &'a str,
+    attempt: &'a str,
+    destination_id: Option<&'a str>,
+    force: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Protocol {
+    version: u16,
+    destination: Identity,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Owner {
+    version: u16,
+    owner: String,
+    job_id: String,
+    destination: Identity,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Group {
+    version: u16,
+    path: String,
+    identity: Identity,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    version: u16,
+    status: String,
+    owner: String,
+    job_id: String,
+    operation_id: String,
+    attempt_id: String,
+    intent: u32,
+    generation: String,
+    source_id: Identity,
+    destination_id: Identity,
+    directory_id: Identity,
+    source_name: String,
+    final_path: String,
+    started: String,
+    due: Option<String>,
+    completed: Option<String>,
+    manifest_digest: String,
+    manifest: Manifest,
+    warning: String,
+}
+
+struct Store<'a> {
+    destination: &'a Path,
+    destination_id: Identity,
+    root: PathBuf,
+    staging: PathBuf,
+    pending: PathBuf,
+    manifests: PathBuf,
+    groups: PathBuf,
+    _lock: File,
+    _pins: Vec<Directory>,
+}
+
+impl<'a> Store<'a> {
+    fn open(destination: &'a Path) -> Result<Self, String> {
+        let mut pins =
+            paths::ancestors(destination).map_err(|e| context("open backup destination", e))?;
+        let destination_id = pins
+            .last()
+            .ok_or("blocked: missing destination identity")?
+            .identity
+            .clone();
+        let root = destination.join(paths::METADATA);
+        pins.push(
+            paths::create_or_open_directory(&root)
+                .map_err(|e| context("open destination metadata", e))?,
+        );
+        let protocol = root.join("protocol.json");
+        if optional_metadata(&protocol)?.is_none() && !uninitialized(&root)? {
+            return Err(
+                "blocked: existing destination metadata is not owned by the backup protocol".into(),
+            );
+        }
+
+        let lock = lock_destination(&root)?;
+        if let Some(protocol) = optional_record::<Protocol>(&protocol)? {
+            if protocol.version != VERSION || protocol.destination != destination_id {
+                return Err(
+                    "blocked: destination identity or backup protocol version changed".into(),
+                );
+            }
+        } else {
+            if !uninitialized(&root)? {
+                return Err("blocked: destination metadata has no valid protocol record".into());
+            }
+            write_record(
+                &protocol,
+                &Protocol {
+                    version: VERSION,
+                    destination: destination_id.clone(),
+                },
+            )?;
+        }
+
+        let staging = root.join("staging");
+        let pending = root.join("pending");
+        let manifests = root.join("manifests");
+        let groups = root.join("groups");
+        for entry in [&staging, &pending, &manifests, &groups] {
+            pins.push(
+                paths::create_or_open_directory(entry)
+                    .map_err(|e| context("open destination metadata", e))?,
+            );
+        }
+        Ok(Self {
+            destination,
+            destination_id,
+            root,
+            staging,
+            pending,
+            manifests,
+            groups,
+            _lock: lock,
+            _pins: pins,
+        })
+    }
+
+    fn claim(&self, job: &str, owner: &str) -> Result<(), String> {
+        let jobs = self.root.join("jobs");
+        let _jobs = paths::create_or_open_directory(&jobs)
+            .map_err(|e| context("open ownership records", e))?;
+        let path = jobs.join(format!("{job}.json"));
+        if let Some(record) = optional_record::<Owner>(&path)? {
+            if record.version != VERSION
+                || record.owner != owner
+                || record.job_id != job
+                || record.destination != self.destination_id
+            {
+                return Err(format!(
+                    "blocked: backup job {job:?} has a different owner or destination identity"
+                ));
+            }
+        } else {
+            for existing in [self.pending.join(job), self.manifests.join(job)] {
+                if optional_metadata(&existing)?.is_some() {
+                    return Err(format!(
+                        "blocked: backup job {job:?} has records but no owner"
+                    ));
+                }
+            }
+            write_record(
+                &path,
+                &Owner {
+                    version: VERSION,
+                    owner: owner.to_owned(),
+                    job_id: job.to_owned(),
+                    destination: self.destination_id.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn manifest_path(&self, job: &str, operation: &str) -> PathBuf {
+        self.manifests.join(job).join(format!("{operation}.json"))
+    }
+
+    fn validate_record(
+        &self,
+        record: &Record,
+        job: &str,
+        operation: &str,
+        status: &str,
+    ) -> Result<(), String> {
+        if record.version != VERSION
+            || record.status != status
+            || record.job_id != job
+            || record.operation_id != operation
+            || record.destination_id != self.destination_id
+            || !paths::component(&record.attempt_id)
+            || record.intent == 0
+            || (record.completed.is_some() != (status == "committed"))
+        {
+            return Err("blocked: inconsistent destination record".into());
+        }
+        paths::published_relative(&record.final_path)?;
+        record
+            .manifest
+            .validate()
+            .map_err(|e| format!("blocked: {e}"))?;
+        if record.manifest_digest != manifest_digest(&record.manifest)? {
+            return Err("blocked: destination manifest digest does not match".into());
+        }
+        Ok(())
+    }
+
+    fn opened_target(&self, record: &Record) -> Result<Option<Directory>, String> {
+        let final_path = self
+            .destination
+            .join(paths::published_relative(&record.final_path)?);
+        if optional_metadata(&final_path)?.is_none() {
+            return Ok(None);
+        }
+        let parent = final_path
+            .parent()
+            .ok_or("blocked: final folder has no parent")?;
+        let _pins =
+            paths::ancestors(parent).map_err(|e| context("check final folder ancestors", e))?;
+        paths::directory(&final_path)
+            .map(Some)
+            .map_err(|e| context("open final folder", e))
+    }
+
+    fn catalog(&self) -> Result<Vec<Record>, String> {
+        let mut entries = Vec::new();
+        for job_dir in read_dir_paths(&self.manifests)? {
+            let job = component_name(&job_dir)?;
+            let _pin = paths::directory(&job_dir)
+                .map_err(|e| context("open job manifest directory", e))?;
+            for record_path in read_dir_paths(&job_dir)? {
+                if record_path.extension().and_then(|value| value.to_str()) == Some("tmp") {
+                    continue;
+                }
+                let op = json_stem(&record_path)?;
+                let record: Record = read_record(&record_path)?;
+                self.validate_record(&record, job, op, "committed")?;
+                entries.push(record);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn staging_path(&self, record: &Record) -> PathBuf {
+        self.staging
+            .join(&record.operation_id)
+            .join(&record.attempt_id)
+    }
+
+    fn group_pins(&self, target: &str, catalog: &[Record]) -> Result<Vec<Directory>, String> {
+        let mut pins = Vec::new();
+        let mut prefix = String::new();
+        for part in target
+            .split('/')
+            .rev()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if catalog
+                .iter()
+                .any(|record| record.final_path.to_uppercase() == prefix.to_uppercase())
+            {
+                return Err("blocked: a snapshot folder cannot contain another snapshot".into());
+            }
+            let target = self.destination.join(paths::published_relative(&prefix)?);
+            let key = blake3::hash(prefix.to_uppercase().as_bytes()).to_hex();
+            let record_path = self.groups.join(format!("{key}.json"));
+            if let Some(group) = optional_record::<Group>(&record_path)? {
+                let pin = paths::directory(&target)
+                    .map_err(|e| context("open snapshot grouping directory", e))?;
+                if group.version != VERSION
+                    || group.path.to_uppercase() != prefix.to_uppercase()
+                    || group.identity != pin.identity
+                {
+                    return Err("blocked: snapshot grouping directory identity changed".into());
+                }
+                pins.push(pin);
+            } else {
+                fs::create_dir(&target).map_err(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        "blocked: snapshot grouping path is an existing unowned tree".to_owned()
+                    } else {
+                        context("create snapshot grouping directory", error)
+                    }
+                })?;
+                let pin = paths::directory(&target)
+                    .map_err(|e| context("open new snapshot grouping directory", e))?;
+                write_record(
+                    &record_path,
+                    &Group {
+                        version: VERSION,
+                        path: prefix.clone(),
+                        identity: pin.identity.clone(),
+                    },
+                )?;
+                pins.push(pin);
+            }
+        }
+        Ok(pins)
+    }
+}
+
+fn context(stage: &str, error: io::Error) -> String {
+    format!("{stage}: {error}")
+}
+
+fn component_name(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| paths::component(name))
+        .ok_or_else(|| "blocked: unrecognized destination metadata path".to_owned())
+}
+
+fn json_stem(path: &Path) -> Result<&str, String> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        return Err("blocked: unrecognized destination metadata file".into());
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| paths::component(stem))
+        .ok_or_else(|| "blocked: unsafe destination metadata name".to_owned())
+}
+
+fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match paths::metadata(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(context("inspect backup path", error)),
+    }
+}
+
+fn read_dir_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::read_dir(path)
+        .map_err(|e| context("enumerate destination metadata", e))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|e| context("read destination metadata entry", e))
+        })
+        .collect()
+}
+
+fn uninitialized(path: &Path) -> Result<bool, String> {
+    Ok(read_dir_paths(path)?
+        .iter()
+        .all(|name| name.file_name().is_some_and(|name| name == "root.lock")))
+}
+
+fn lock_destination(root: &Path) -> Result<File, String> {
+    let path = root.join("root.lock");
+    optional_metadata(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0).custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| context("acquire destination lock", e))?;
+    let data = file
+        .metadata()
+        .map_err(|e| context("validate destination lock", e))?;
+    if !data.is_file() || crate::sync::path_safety::is_reparse_or_symlink_meta(&data) {
+        return Err("blocked: destination lock is not a regular file".into());
+    }
+    file.try_lock()
+        .map_err(|e| format!("acquire destination lock: {e}"))?;
+    Ok(file)
+}
+
+fn optional_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    if optional_metadata(path)?.is_some() {
+        read_record(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let parent = path
+        .parent()
+        .ok_or("blocked: metadata record has no parent")?;
+    let _pins = paths::ancestors(parent).map_err(|e| context("open metadata ancestors", e))?;
+    let file = paths::read_file(path).map_err(|e| context("open destination record", e))?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("blocked: invalid destination metadata: {e}"))
+}
+
+fn write_record<T: Serialize>(path: &Path, record: &T) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or("blocked: metadata record has no parent")?;
+    let _pins = paths::ancestors(parent).map_err(|e| context("open metadata ancestors", e))?;
+    let temporary = parent.join(format!("{}.tmp", Uuid::new_v4()));
+    let mut output = io::BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|e| context("create temporary destination record", e))?,
+    );
+    serde_json::to_writer(&mut output, record)
+        .map_err(|e| format!("write destination metadata: {e}"))?;
+    output
+        .flush()
+        .map_err(|e| context("flush destination record", e))?;
+    output
+        .get_ref()
+        .sync_all()
+        .map_err(|e| context("persist destination record", e))?;
+    drop(output);
+    paths::rename_exclusive(&temporary, path).map_err(|e| context("publish destination record", e))
+}
+
+fn manifest_digest(manifest: &Manifest) -> Result<String, String> {
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer(&mut hash, manifest)
+        .map_err(|e| format!("encode backup manifest: {e}"))?;
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn inspect_stage(store: &Store<'_>, record: &Record) -> Result<Option<Directory>, String> {
+    let path = store.staging_path(record);
+    if optional_metadata(&path)?.is_none() {
+        return Ok(None);
+    }
+    let parent = path.parent().ok_or("blocked: staging path has no parent")?;
+    let _pins = paths::ancestors(parent).map_err(|e| context("validate staging ancestors", e))?;
+    let stage = paths::directory(&path).map_err(|e| context("open staged snapshot", e))?;
+    if stage.identity != record.directory_id {
+        return Err("uncertain: staged directory identity changed".into());
+    }
+    Ok(Some(stage))
+}
+
+fn commit_final(
+    store: &Store<'_>,
+    mut record: Record,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<(PathBuf, bool, String), String> {
+    let final_path = store
+        .destination
+        .join(paths::published_relative(&record.final_path)?);
+    let pins = paths::ancestors(&final_path)
+        .map_err(|error| format!("uncertain: open published snapshot: {error}"))?;
+    if pins.last().map(|pin| &pin.identity) != Some(&record.directory_id) {
+        return Err("uncertain: published folder has an unexpected identity".into());
+    }
+    let actual = Manifest::scan(&final_path, cancel, throttle)
+        .map_err(|error| format!("uncertain: cannot verify published folder: {error}"))?;
+    if !actual.matches(&record.manifest) {
+        return Err("uncertain: published folder no longer matches the prepared inventory".into());
+    }
+    store
+        ._lock
+        .sync_all()
+        .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+    record.status = "committed".to_owned();
+    record.completed = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+    write_record(
+        &store.manifest_path(&record.job_id, &record.operation_id),
+        &record,
+    )
+    .map_err(|error| format!("uncertain: cannot commit destination metadata: {error}"))?;
+    tracing::info!(
+        job_id = %record.job_id,
+        operation_id = %record.operation_id,
+        "Backup snapshot verified and committed"
+    );
+    Ok((final_path, true, record.warning))
+}
+
+fn recover(
+    store: &Store<'_>,
+    spec: &Spec<'_>,
+    request: &Request<'_>,
+    catalog: &[Record],
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<Option<(PathBuf, bool, String)>, String> {
+    if let Some(record) = catalog
+        .iter()
+        .find(|entry| entry.job_id == spec.job_id && entry.operation_id == request.operation)
+    {
+        if record.owner != request.owner || record.generation != spec.generation {
+            return Err(
+                "blocked: committed operation has a different owner or configuration generation"
+                    .into(),
+            );
+        }
+        let final_path = store
+            .destination
+            .join(paths::published_relative(&record.final_path)?);
+        let pins = paths::ancestors(&final_path).map_err(|error| {
+            format!("uncertain: committed snapshot cannot be reopened: {error}")
+        })?;
+        if pins.last().map(|pin| &pin.identity) != Some(&record.directory_id) {
+            return Err("uncertain: committed snapshot identity changed".into());
+        }
+        if !Manifest::scan(&final_path, cancel, throttle)
+            .map_err(|error| format!("uncertain: cannot verify committed snapshot: {error}"))?
+            .matches(&record.manifest)
+        {
+            return Err("uncertain: committed operation no longer verifies".into());
+        }
+        return Ok(Some((final_path, true, record.warning.clone())));
+    }
+
+    for job_dir in read_dir_paths(&store.pending)? {
+        let job = component_name(&job_dir)?;
+        let _job_pin =
+            paths::directory(&job_dir).map_err(|e| context("open pending job directory", e))?;
+        for op_dir in read_dir_paths(&job_dir)? {
+            let operation = component_name(&op_dir)?;
+            if catalog
+                .iter()
+                .any(|record| record.job_id == job && record.operation_id == operation)
+            {
+                continue;
+            }
+            let _op_pin = paths::directory(&op_dir)
+                .map_err(|e| context("open pending operation directory", e))?;
+            let mut intents = read_dir_paths(&op_dir)?;
+            intents.sort_unstable();
+            for path in intents.into_iter().rev() {
+                if path.extension().and_then(|value| value.to_str()) == Some("tmp") {
+                    continue;
+                }
+                let intent = json_stem(&path)?
+                    .parse::<u32>()
+                    .map_err(|_| "blocked: invalid pending intent number")?;
+                let record: Record = read_record(&path)?;
+                store.validate_record(&record, job, operation, "pending")?;
+                if record.intent != intent {
+                    return Err("blocked: pending intent number does not match its record".into());
+                }
+
+                // Only the latest intent for an operation can have renamed the
+                // staging folder. Older intents described confirmed collisions.
+                let stage = inspect_stage(store, &record)?;
+                let final_owner = store.opened_target(&record)?;
+                let final_matches =
+                    final_owner.as_ref().map(|pin| &pin.identity) == Some(&record.directory_id);
+                if stage.is_some() && !final_matches {
+                    break;
+                }
+                if stage.is_none() && final_matches {
+                    if job != spec.job_id
+                        || operation != request.operation
+                        || record.owner != request.owner
+                        || record.generation != spec.generation
+                    {
+                        return Err("uncertain: another backup operation must reconcile its published directory".into());
+                    }
+                    drop(final_owner);
+                    return commit_final(store, record, cancel, throttle).map(Some);
+                }
+                return Err(
+                    "uncertain: cannot prove the outcome of a previous backup publication".into(),
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn source_manifest(
+    source: &Path,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<Manifest, String> {
+    let manifest = Manifest::scan(source, cancel, throttle)
+        .map_err(|error| context("inventory source", error))?;
+    if manifest.files == 0 {
+        return Err("backup source has no regular files".into());
+    }
+    Ok(manifest)
+}
+
+fn latest_health(
+    store: &Store<'_>,
+    record: &Record,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<bool, String> {
+    let final_path = store
+        .destination
+        .join(paths::published_relative(&record.final_path)?);
+    let pins = match paths::ancestors(&final_path) {
+        Ok(pins) => pins,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(context("check latest snapshot path", error)),
+    };
+    if pins.last().map(|pin| &pin.identity) != Some(&record.directory_id) {
+        return Ok(false);
+    }
+    match Manifest::scan(&final_path, cancel, throttle) {
+        Ok(actual) => Ok(actual.matches(&record.manifest)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(context("verify latest snapshot", error)),
+    }
+}
+
+fn suffix(base: &str, revision: u32) -> Result<String, String> {
+    let name = if revision == 1 {
+        base.to_owned()
+    } else {
+        format!("{base}_{revision:02}")
+    };
+    paths::published_relative(&name)?;
+    Ok(name)
+}
+
+fn available(store: &Store<'_>, name: &str, catalog: &[Record]) -> Result<bool, String> {
+    let key = name.to_uppercase();
+    if catalog.iter().any(|record| {
+        let path = record.final_path.to_uppercase();
+        path == key
+            || path
+                .strip_prefix(&key)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
+        return Ok(false);
+    }
+    Ok(optional_metadata(&store.destination.join(paths::published_relative(name)?))?.is_none())
+}
+
+fn create_directory(path: &Path, stage: &str) -> Result<Directory, String> {
+    fs::create_dir(path).map_err(|error| context(stage, error))?;
+    paths::directory(path).map_err(|error| context(stage, error))
+}
+
+fn run(
+    spec: &Spec<'_>,
+    request: Request<'_>,
+    cancel: &AtomicBool,
+    throttle: &mut dyn FnMut(usize) -> Result<(), String>,
+    revalidate: impl Fn() -> Result<(), String>,
+) -> Result<(PathBuf, bool, String), String> {
+    check_cancel(cancel).map_err(|error| error.to_string())?;
+    if [spec.job_id, request.operation, request.attempt]
+        .into_iter()
+        .any(|id| !paths::component(id))
+    {
+        return Err("blocked: invalid backup identity".into());
+    }
+    let started = Local::now();
+    let base = paths::expand(spec, &started)?;
+    let source_pins =
+        paths::ancestors(spec.source).map_err(|error| context("open backup source", error))?;
+    let destination_pins = paths::ancestors(spec.destination)
+        .map_err(|error| context("open backup destination", error))?;
+    let source_id = &source_pins
+        .last()
+        .ok_or("blocked: missing source identity")?
+        .identity;
+    let destination_id = &destination_pins
+        .last()
+        .ok_or("blocked: missing destination identity")?
+        .identity;
+    if let Some(expected) = request.destination_id {
+        let expected: Identity = serde_json::from_str(expected)
+            .map_err(|error| format!("blocked: invalid journaled destination identity: {error}"))?;
+        if expected != *destination_id {
+            return Err("blocked: destination identity differs from the local journal".into());
+        }
+    }
+    if source_pins
+        .iter()
+        .any(|pin| &pin.identity == destination_id)
+        || destination_pins
+            .iter()
+            .any(|pin| &pin.identity == source_id)
+    {
+        return Err("blocked: source and destination have overlapping directory identities".into());
+    }
+    let store = Store::open(spec.destination)?;
+    if &store.destination_id != destination_id {
+        return Err("blocked: destination was remapped during startup".into());
+    }
+    store.claim(spec.job_id, request.owner)?;
+    let catalog = store.catalog()?;
+    if let Some(done) = recover(&store, spec, &request, &catalog, cancel, throttle)? {
+        return Ok(done);
+    }
+
+    let source = source_manifest(spec.source, cancel, throttle)?;
+    let latest = catalog
+        .iter()
+        .filter(|record| record.job_id == spec.job_id)
+        .max_by_key(|record| (record.completed.as_deref(), record.operation_id.as_str()));
+    let mut warnings = Vec::new();
+    if let Some(latest) = latest {
+        if latest.owner != request.owner {
+            return Err("blocked: latest manifest has a different owner".into());
+        }
+        if latest_health(&store, latest, cancel, throttle)? {
+            if spec.skip_unchanged && !request.force && source.matches(&latest.manifest) {
+                if !source.matches(&source_manifest(spec.source, cancel, throttle)?) {
+                    return Err("source changed while checking for an unchanged snapshot".into());
+                }
+                tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Backup verified unchanged");
+                let path = store
+                    .destination
+                    .join(paths::published_relative(&latest.final_path)?);
+                return Ok((path, false, String::new()));
+            }
+            if source.files <= latest.manifest.files / 2
+                || (latest.manifest.bytes > 0 && source.bytes <= latest.manifest.bytes / 2)
+            {
+                warnings.push("source file count or byte size fell by at least 50%");
+            }
+        } else {
+            warnings.push("latest snapshot is missing or corrupt");
+        }
+    }
+
+    let staging_operation = store.staging.join(request.operation);
+    let _staging_operation = paths::create_or_open_directory(&staging_operation)
+        .map_err(|error| context("open staging operation directory", error))?;
+    let staging = staging_operation.join(request.attempt);
+    let staging_pin = create_directory(&staging, "create exclusive staging attempt")?;
+    tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Staging backup snapshot");
+    source
+        .materialize(spec.source, &staging, cancel, throttle)
+        .map_err(|error| context("copy source into staging", error))?;
+    let staged = Manifest::scan(&staging, cancel, throttle)
+        .map_err(|error| context("verify staging inventory", error))?;
+    let rescanned = source_manifest(spec.source, cancel, throttle)?;
+    if !source.matches(&staged) || !source.matches(&rescanned) {
+        return Err(
+            "the initial source, staged files, and final source inventories do not match".into(),
+        );
+    }
+    let directory_id = staging_pin.identity.clone();
+    drop(staging_pin);
+
+    let manifest_job = store.manifests.join(spec.job_id);
+    let _manifest_job = paths::create_or_open_directory(&manifest_job)
+        .map_err(|error| context("open job manifest directory", error))?;
+    let pending_job = store.pending.join(spec.job_id);
+    let _pending_job = paths::create_or_open_directory(&pending_job)
+        .map_err(|error| context("open pending job directory", error))?;
+    let pending_op = pending_job.join(request.operation);
+    let _pending_op = paths::create_or_open_directory(&pending_op)
+        .map_err(|error| context("open pending operation directory", error))?;
+    let mut intent = 0_u32;
+    for path in read_dir_paths(&pending_op)? {
+        if path.extension().and_then(|extension| extension.to_str()) == Some("tmp") {
+            continue;
+        }
+        let previous = json_stem(&path)?
+            .parse()
+            .map_err(|_| "blocked: invalid existing pending intent number")?;
+        intent = intent.max(previous);
+    }
+    let warning = warnings.join(". ");
+    let mut record = Record {
+        version: VERSION,
+        status: "pending".into(),
+        owner: request.owner.into(),
+        job_id: spec.job_id.into(),
+        operation_id: request.operation.into(),
+        attempt_id: request.attempt.into(),
+        intent,
+        generation: spec.generation.into(),
+        source_id: source_id.clone(),
+        destination_id: destination_id.clone(),
+        directory_id,
+        source_name: spec
+            .source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(spec.job_name)
+            .into(),
+        final_path: String::new(),
+        started: started.to_rfc3339(),
+        due: spec.due.map(|date| date.to_rfc3339()),
+        completed: None,
+        manifest_digest: manifest_digest(&source)?,
+        manifest: source,
+        warning,
+    };
+
+    let _group_pins = store.group_pins(&base, &catalog)?;
+    for number in 1..=10_000 {
+        let name = suffix(&base, number)?;
+        if !available(&store, &name, &catalog)? {
+            continue;
+        }
+        check_cancel(cancel).map_err(|error| error.to_string())?;
+        revalidate()?;
+        if &paths::directory(spec.destination)
+            .map_err(|error| context("revalidate backup destination", error))?
+            .identity
+            != destination_id
+            || &paths::directory(spec.source)
+                .map_err(|error| context("revalidate backup source", error))?
+                .identity
+                != source_id
+        {
+            return Err("blocked: backup roots changed before publication".into());
+        }
+        record.final_path = name;
+        if inspect_stage(&store, &record)?.is_none() {
+            return Err("uncertain: verified staging folder disappeared before publication".into());
+        }
+        record.intent = record
+            .intent
+            .checked_add(1)
+            .ok_or("blocked: publication intent numbers exhausted")?;
+        store
+            ._lock
+            .sync_all()
+            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+        write_record(
+            &pending_op.join(format!("{:010}.json", record.intent)),
+            &record,
+        )?;
+        let final_path = store
+            .destination
+            .join(paths::published_relative(&record.final_path)?);
+        match paths::rename_exclusive(&staging, &final_path) {
+            Ok(()) => {
+                #[cfg(test)]
+                if STOP_AFTER_RENAME.with(|stop| stop.replace(false)) {
+                    return Err("uncertain: simulated lost rename acknowledgement".into());
+                }
+                return commit_final(&store, record, cancel, throttle);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && inspect_stage(&store, &record)?.is_some()
+                    && optional_metadata(&final_path)?.is_some() =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "uncertain: exclusive directory publication failed: {error}"
+                ));
+            }
+        }
+    }
+    Err("blocked: snapshot name suffixes exhausted".into())
+}

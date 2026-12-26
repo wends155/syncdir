@@ -1,0 +1,236 @@
+use super::*;
+use std::io::Write;
+
+fn run(
+    spec: &Spec<'_>,
+    owner: &str,
+    operation: &str,
+    force: bool,
+) -> Result<(PathBuf, bool, String), String> {
+    execute_snapshot(
+        spec,
+        owner,
+        operation,
+        force,
+        &AtomicBool::new(false),
+        &mut |_| Ok(()),
+    )
+}
+
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("Project");
+    let destination = root.path().join("Backup");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    (root, source, destination)
+}
+
+fn spec<'a>(source: &'a Path, destination: &'a Path) -> Spec<'a> {
+    Spec {
+        job_id: "project",
+        job_name: "Engineering project",
+        source,
+        destination,
+        pattern: "2026/December/Project",
+        skip_unchanged: true,
+        generation: "generation",
+        due: None,
+    }
+}
+
+#[test]
+fn full_inventory_deduplication_force_and_healing() {
+    let (_root, source, destination) = fixture();
+    fs::create_dir(source.join("Empty")).unwrap();
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    fs::write(source.join("zero"), b"").unwrap();
+    let spec = spec(&source, &destination);
+
+    let (first, created, _) = run(&spec, "owner", "first", false).unwrap();
+    assert!(created);
+    assert_eq!(fs::read(first.join("project.bin")).unwrap(), b"abc");
+    assert!(first.join("Empty").is_dir());
+    assert_eq!(fs::metadata(first.join("zero")).unwrap().len(), 0);
+    let metadata =
+        fs::read_to_string(destination.join(".syncdir/manifests/project/first.json")).unwrap();
+    assert!(metadata.contains("2026/December/Project"));
+    assert!(metadata.contains("committed"));
+
+    let (same, created, _) = run(&spec, "owner", "same", false).unwrap();
+    assert_eq!(same, first);
+    assert!(!created);
+
+    let (repeat, created, _) = run(&spec, "owner", "forced", true).unwrap();
+    assert!(repeat.ends_with("Project_02"));
+    assert!(created);
+    fs::write(repeat.join("project.bin"), b"xyz").unwrap();
+    let (healed, created, warning) = run(&spec, "owner", "healed", false).unwrap();
+    assert!(healed.ends_with("Project_03"));
+    assert!(created);
+    assert!(warning.contains("corrupt"));
+    assert_eq!(fs::read(first.join("project.bin")).unwrap(), b"abc");
+    assert_eq!(fs::read(repeat.join("project.bin")).unwrap(), b"xyz");
+
+    // A committed operation can be recovered without the original source.
+    fs::remove_file(source.join("project.bin")).unwrap();
+    let (recovered, created, _) = run(&spec, "owner", "healed", true).unwrap();
+    assert_eq!(healed, recovered);
+    assert!(created);
+}
+
+#[test]
+fn empty_source_and_foreign_owner_preserve_existing_data() {
+    let (_root, source, destination) = fixture();
+    let spec = spec(&source, &destination);
+    fs::create_dir(source.join("Empty")).unwrap();
+    assert!(
+        run(&spec, "owner", "empty", false)
+            .unwrap_err()
+            .contains("no regular files")
+    );
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    let (first, _, _) = run(&spec, "owner", "first", false).unwrap();
+    assert!(
+        run(&spec, "other-owner", "foreign", true)
+            .unwrap_err()
+            .contains("owner")
+    );
+    assert_eq!(fs::read(first.join("project.bin")).unwrap(), b"abc");
+}
+
+#[test]
+fn foreign_paths_and_nested_publication_are_not_modified() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    fs::create_dir(destination.join("foreign")).unwrap();
+    fs::write(destination.join("foreign/sentinel"), b"keep").unwrap();
+    let mut spec = spec(&source, &destination);
+    spec.pattern = "foreign/inside";
+    assert!(run(&spec, "owner", "foreign-path", true).is_err());
+    assert!(!destination.join("foreign/inside").exists());
+    assert_eq!(
+        fs::read(destination.join("foreign/sentinel")).unwrap(),
+        b"keep"
+    );
+
+    spec.pattern = "2026/December/Project";
+    let (first, _, _) = run(&spec, "owner", "first", false).unwrap();
+    spec.pattern = "2026/December/Project/tree";
+    assert!(run(&spec, "owner", "nested", true).is_err());
+    assert!(!first.join("tree").exists());
+}
+
+#[test]
+fn cancellation_and_source_mutation_never_publish() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), vec![3u8; 200_000]).unwrap();
+    let spec = spec(&source, &destination);
+    let cancel = AtomicBool::new(true);
+    assert!(execute_snapshot(&spec, "owner", "cancel", false, &cancel, &mut |_| Ok(())).is_err());
+
+    let cancel = AtomicBool::new(false);
+    let mut reads = 0;
+    let result = execute_snapshot(&spec, "owner", "changed", false, &cancel, &mut |_| {
+        reads += 1;
+        if reads == 6 {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(source.join("project.bin"))
+                .unwrap()
+                .write_all(b"mutation")
+                .unwrap();
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!destination.join("2026/December/Project").exists());
+}
+
+#[test]
+fn a_published_directory_recovers_exactly_once_after_lost_acknowledgement() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    let spec = spec(&source, &destination);
+    STOP_AFTER_RENAME.with(|stop| stop.set(true));
+    let error = run(&spec, "owner", "interrupted", true).unwrap_err();
+    assert!(error.starts_with("uncertain:"));
+    let final_path = destination.join("2026/December/Project");
+    assert!(final_path.is_dir());
+    assert!(
+        !destination
+            .join(".syncdir/manifests/project/interrupted.json")
+            .exists()
+    );
+    // The final folder already exists. Recovery must not capture newer bytes.
+    fs::write(source.join("project.bin"), b"new").unwrap();
+    for _ in 0..2 {
+        let (recovered, created, _) = run(&spec, "owner", "interrupted", true).unwrap();
+        assert_eq!(recovered, final_path);
+        assert!(created);
+        assert_eq!(fs::read(recovered.join("project.bin")).unwrap(), b"abc");
+    }
+    assert_eq!(
+        fs::read_dir(destination.join(".syncdir/manifests/project"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn journaled_destination_identity_rejects_an_empty_remapped_root() {
+    let (root, source, destination) = fixture();
+    let expected =
+        serde_json::to_string(&paths::directory(&destination).unwrap().identity).unwrap();
+    let other = root.path().join("Other destination");
+    fs::create_dir(&other).unwrap();
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    let spec = spec(&source, &other);
+    let result = super::run(
+        &spec,
+        Request {
+            owner: "owner",
+            operation: "operation",
+            attempt: "attempt",
+            destination_id: Some(&expected),
+            force: false,
+        },
+        &AtomicBool::new(false),
+        &mut |_| Ok(()),
+        || Ok(()),
+    );
+    assert!(result.unwrap_err().contains("identity differs"));
+    assert!(!other.join(".syncdir").exists());
+}
+
+#[test]
+fn strict_names_reject_reserved_devices_and_escapes() {
+    use chrono::TimeZone;
+
+    let (_root, source, destination) = fixture();
+    let mut spec = spec(&source, &destination);
+    let at = chrono::Local.timestamp_opt(1_798_300_000, 0).unwrap();
+    for pattern in [
+        "../outside",
+        "/absolute",
+        "C:\\disk",
+        "2026//December",
+        "2026/COM¹.log",
+        "Archive/x",
+        ".syncdir/Y",
+        "name./child",
+        "trailing/space ",
+        "hidden/{unknown}",
+        "braces/{source_name",
+    ] {
+        spec.pattern = pattern;
+        assert!(paths::expand(&spec, &at).is_err(), "accepted {pattern}");
+    }
+    spec.pattern = "{job_name}/{source_name}_{YYYY}";
+    assert!(
+        paths::expand(&spec, &at)
+            .unwrap()
+            .starts_with("Engineering project/Project_")
+    );
+}
