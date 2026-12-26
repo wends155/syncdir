@@ -1,7 +1,9 @@
 //! Exercise the operator examples through the same loader as startup.
 #[test]
 fn documented_jobs_load_in_both_modes() {
-    let guide = std::fs::read_to_string("docs/backups.md").unwrap();
+    let guide = std::fs::read_to_string("docs/backups.md")
+        .unwrap()
+        .replace("\r\n", "\n");
     let blocks: Vec<_> = guide
         .split("```toml\n")
         .skip(1)

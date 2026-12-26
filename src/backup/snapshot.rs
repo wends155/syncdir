@@ -660,13 +660,17 @@ fn recover(
                 if stage.is_some() && !final_matches {
                     break;
                 }
+                if job != spec.job_id || operation != request.operation {
+                    return Err(
+                        "waiting: another backup operation must reconcile its destination".into(),
+                    );
+                }
                 if stage.is_none() && final_matches {
-                    if job != spec.job_id
-                        || operation != request.operation
-                        || record.owner != request.owner
-                        || record.generation != spec.generation
-                    {
-                        return Err("uncertain: another backup operation must reconcile its published directory".into());
+                    if record.owner != request.owner || record.generation != spec.generation {
+                        return Err(
+                            "uncertain: published directory is owned by another job generation"
+                                .into(),
+                        );
                     }
                     drop(final_owner);
                     return commit_final(store, record, cancel, throttle).map(Some);

@@ -38,3 +38,6 @@ jobs:
           cargo +stable build --locked --release
       - name: Check Windows startup and CLI
         run: ./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe -DebugExe ./target/debug/syncdir.exe
+      - name: Measure verified snapshots on disposable local storage
+        run: |
+          cargo +stable test --locked --release --lib snapshot_storage_probe -- --ignored --nocapture

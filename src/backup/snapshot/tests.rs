@@ -234,3 +234,73 @@ fn strict_names_reject_reserved_devices_and_escapes() {
             .starts_with("Engineering project/Project_")
     );
 }
+
+#[test]
+fn competing_request_yields_to_the_operation_that_lost_its_rename_ack() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"abc").unwrap();
+    let spec = spec(&source, &destination);
+    STOP_AFTER_RENAME.with(|stop| stop.set(true));
+    assert!(
+        run(&spec, "owner", "original", true)
+            .unwrap_err()
+            .starts_with("uncertain:")
+    );
+    // Only the original request can finish the intent. Flagging both as
+    // uncertain would make each scheduler entry wait for the other forever.
+    assert!(
+        run(&spec, "owner", "competitor", true)
+            .unwrap_err()
+            .starts_with("waiting:")
+    );
+    let first = run(&spec, "owner", "original", true).unwrap().0;
+    let second = run(&spec, "owner", "competitor", true).unwrap().0;
+    assert_ne!(first, second);
+    let sidecars = destination.join(".syncdir/manifests/project");
+    let committed: Record = read_record(&sidecars.join("competitor.json")).unwrap();
+    assert_eq!(destination.join(committed.final_path), second);
+    fs::write(sidecars.join("competitor.json"), b"{").unwrap();
+    assert!(run(&spec, "owner", "next", true).is_err());
+    for folder in [first, second] {
+        assert_eq!(fs::read(folder.join("project.bin")).unwrap(), b"abc");
+    }
+}
+
+#[test]
+#[ignore = "separate Windows CI storage probe, needs over 2 GiB of scratch space"]
+fn snapshot_storage_probe() {
+    for (files, bytes) in [(1000, 100_000u64), (1, 1_000_000_000)] {
+        let (_root, source, destination) = fixture();
+        let block = [0x5au8; 65536];
+        for i in 0..files {
+            let mut file = File::create(source.join(format!("part-{i}.bin"))).unwrap();
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let n = remaining.min(block.len() as u64) as usize;
+                file.write_all(&block[..n]).unwrap();
+                remaining -= n as u64;
+            }
+        }
+        let start = std::time::Instant::now();
+        let mut transferred = 0u64;
+        let (_, created, _) = execute_snapshot(
+            &spec(&source, &destination),
+            "test",
+            "probe",
+            false,
+            &AtomicBool::new(false),
+            &mut |n| {
+                transferred += n as u64;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(created);
+        assert!(transferred >= bytes * files * 3);
+        println!(
+            "Storage probe files={files} bytes={} payload_io={transferred} elapsed_ms={}",
+            files * bytes,
+            start.elapsed().as_millis()
+        );
+    }
+}
