@@ -33,6 +33,18 @@ jobs:
           $archives = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' -File)
           if ($archives.Length -ne 1) { throw 'Expected one Windows release archive.' }
           ./scripts/test-windows-startup.ps1 -ZipPath $archives[0].FullName
+          $unpacked = Join-Path $env:RUNNER_TEMP "syncdir-package-$([guid]::NewGuid())"
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $unpacked
+          ./scripts/test-windows-backups.ps1 -Exe "$unpacked/syncdir.exe" -Smoke `
+            -TestRoot $env:RUNNER_TEMP -EvidenceDir ./evidence/backups
+      - name: Save packaged backup results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-backup-smoke
+          path: evidence/backups/backup-results.json
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64

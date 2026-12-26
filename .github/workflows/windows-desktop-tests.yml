@@ -12,7 +12,7 @@ permissions:
 jobs:
   desktop:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -39,6 +39,17 @@ jobs:
         run: |
           ./scripts/test-windows-desktop.ps1 -Exe ./target/release/syncdir.exe `
             -EvidenceDir ./evidence/desktop -PreviousExe "$env:RUNNER_TEMP/rollback/syncdir.exe"
+      - name: Check backup-only, combined and downgrade behavior
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'syncdir-v0.1.15.zip'
+          Invoke-WebRequest 'https://github.com/wends155/syncdir/releases/download/v0.1.15/syncdir-v0.1.15-x86_64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne '3f223a47106740cc2a18193e5a8a73ef2257fcb1ed2d57e4449709dac052e816') {
+            throw 'Unexpected v0.1.15 archive digest'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/rollback-015"
+          ./scripts/test-windows-backups.ps1 -Exe ./target/release/syncdir.exe `
+            -TestRoot $env:RUNNER_TEMP -EvidenceDir ./evidence/backups `
+            -PreviousExe "$env:RUNNER_TEMP/rollback-015/syncdir.exe"
       - name: Report desktop coverage
         if: always()
         run: |
@@ -56,6 +67,18 @@ jobs:
             $report.Limits
           ) | Add-Content $env:GITHUB_STEP_SUMMARY
           if ($report.Outcome -ne 'Passed') { throw "Desktop coverage incomplete ($($report.Outcome))" }
+      - name: Report backup coverage
+        if: always()
+        run: |
+          $report = Get-Content -Raw -LiteralPath ./evidence/backups/backup-results.json | ConvertFrom-Json
+          @(
+            "## Backup checks — $($report.Outcome)"
+            ''
+            '| Case | Result | Check |'
+            '|---|---|---|'
+            foreach ($check in $report.Checks) { "| $($check.Case) | $($check.Result) | $($check.Description) |" }
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($report.Outcome -ne 'Passed') { throw 'Backup desktop checks incomplete.' }
       - name: Collect test evidence
         if: always()
         uses: actions/upload-artifact@v7
