@@ -82,3 +82,6 @@ pub use daemon::{DaemonTrayHandler, SyncDaemon};
 
 /// Copyright notice for syncdir.
 pub const COPYRIGHT: &str = "(c) 2026 Wendell Saligan";
+
+mod backup;
+pub use backup::ApplicationConfig;

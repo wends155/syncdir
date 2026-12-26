@@ -1087,7 +1087,7 @@ pub fn system_root() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
 }
 
-fn preprocess_config_toml(content: &str) -> String {
+pub(crate) fn preprocess_config_toml(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let mut in_dest_dirs_array = false;
 
@@ -1105,7 +1105,9 @@ fn preprocess_config_toml(content: &str) -> String {
 
     for line in content.lines() {
         let trimmed = line.trim();
-        let is_config_line = (trimmed.starts_with("source_dir") || trimmed.starts_with("dest_dir"))
+        let is_config_line = (trimmed.starts_with("source_dir")
+            || trimmed.starts_with("dest_dir")
+            || trimmed.starts_with("destination_dir"))
             && trimmed.contains('=');
 
         let starts_dest_dirs = trimmed.starts_with("dest_dirs") && trimmed.contains('=');
