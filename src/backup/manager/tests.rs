@@ -244,3 +244,78 @@ fn disabled_period_is_not_replayed() {
     assert!(january < restarted.next.unwrap().utc);
     assert!(journal.pending().unwrap().is_empty());
 }
+
+#[test]
+fn stopping_keeps_unpublished_work_pending_but_preserves_recovery_fences() {
+    for error in [
+        "Backup cancelled",
+        "inventory: backup cancelled",
+        "copy: Backup cancelled",
+    ] {
+        assert!(super::is_interrupted(error, true));
+        assert!(!super::is_interrupted(error, false));
+    }
+    for error in [
+        "uncertain: backup cancelled",
+        "blocked: backup cancelled",
+        "write failed",
+    ] {
+        assert!(!super::is_interrupted(error, true));
+    }
+}
+
+#[test]
+fn overdue_slots_drive_one_real_snapshot_and_do_not_replay_on_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let mut spec = job("overdue");
+    spec.source_dir = root.path().join("input");
+    spec.destination_dir = root.path().join("output");
+    spec.skip_unchanged = false;
+    for dir in [&spec.source_dir, &spec.destination_dir] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(spec.source_dir.join("project"), b"stable").unwrap();
+    let test_start = Utc::now();
+    let old = test_start - CalendarDuration::days(30);
+    let generation = Journal::open(&state)
+        .unwrap()
+        .configure(std::slice::from_ref(&spec), old)
+        .unwrap()
+        .remove(0);
+    assert!(generation.next.unwrap().utc < Utc::now());
+    let settings = crate::backup::Settings::default();
+    let manager =
+        super::Manager::start(vec![spec.clone()], settings.clone(), state.clone()).unwrap();
+    let handle = manager.handle();
+    let start = Instant::now();
+    while handle.latest("overdue").is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{}",
+            handle.status("overdue")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let path = handle.latest("overdue").unwrap();
+    assert_eq!(std::fs::read(path.join("project")).unwrap(), b"stable");
+    drop(manager);
+    let mut reopened = Journal::open(&state).unwrap();
+    let next = reopened.configure(&[spec], Utc::now()).unwrap().remove(0);
+    assert_eq!(next.id, generation.id);
+    assert!(next.next.unwrap().utc > test_start);
+    assert!(reopened.pending().unwrap().is_empty());
+    assert_eq!(reopened.history(&next.id).unwrap().unwrap().latest, path);
+}
+
+#[test]
+fn damaged_journal_and_competing_opener_do_not_reset_ownership() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = Journal::open(root.path()).unwrap();
+    assert!(Journal::open(root.path()).is_err());
+    drop(journal);
+    let db = root.path().join("backup_state.db");
+    std::fs::write(&db, b"invalid database").unwrap();
+    assert!(Journal::open(root.path()).is_err());
+    assert_eq!(std::fs::read(&db).unwrap(), b"invalid database");
+}

@@ -138,6 +138,7 @@ impl Manager {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let worker = Worker::start(
+            state_dir,
             journal.owner.clone(),
             settings.bandwidth_limit_mbps,
             handle.cancelled.clone(),
@@ -259,7 +260,12 @@ impl Handle {
 }
 
 impl Worker {
-    fn start(owner: String, limit: u32, cancelled: Arc<AtomicBool>) -> Result<Self, String> {
+    fn start(
+        state: PathBuf,
+        owner: String,
+        limit: u32,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let (sender, work) = mpsc::sync_channel::<Work>(1);
         let (finished, results) = mpsc::sync_channel(1);
         let worker_cancelled = cancelled.clone();
@@ -268,8 +274,14 @@ impl Worker {
             .spawn(move || {
                 let mut limiter = Limiter::new(limit, Instant::now());
                 while let Ok(work) = work.recv() {
-                    let result =
-                        run_snapshot(&work, &owner, &worker_cancelled, &mut limiter, &finished);
+                    let result = run_snapshot(
+                        &work,
+                        &state,
+                        &owner,
+                        &worker_cancelled,
+                        &mut limiter,
+                        &finished,
+                    );
                     if finished
                         .send(WorkerEvent::Finished(Box::new(Finished { work, result })))
                         .is_err()
@@ -555,9 +567,7 @@ impl Controller {
                     state.next = entry.generation.next.map(|slot| slot.utc);
                 }
             }
-            Err(error)
-                if self.handle.cancelled.load(Ordering::Acquire) && error == "Backup cancelled" =>
-            {
+            Err(error) if is_interrupted(&error, self.handle.cancelled.load(Ordering::Acquire)) => {
                 self.journal.interrupt(operation_id, &work.attempt, now)?;
             }
             Err(error) => {
@@ -603,6 +613,7 @@ impl Controller {
 
 fn run_snapshot(
     work: &Work,
+    state: &Path,
     owner: &str,
     cancelled: &AtomicBool,
     limiter: &mut Limiter,
@@ -639,6 +650,7 @@ fn run_snapshot(
     };
     snapshot::execute(
         &work.job,
+        state,
         owner,
         &work.request.id,
         &work.attempt,
@@ -649,6 +661,18 @@ fn run_snapshot(
         cancelled,
         &mut throttle,
     )
+}
+
+// A cancellation may carry a copy/scan context. Never erase a recovery
+// fence if the stop arrived during verification after a rename.
+fn is_interrupted(error: &str, stopping: bool) -> bool {
+    stopping
+        && !error.starts_with("uncertain:")
+        && !error.starts_with("blocked:")
+        && error
+            .rsplit(": ")
+            .next()
+            .is_some_and(|cause| cause.eq_ignore_ascii_case("backup cancelled"))
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {

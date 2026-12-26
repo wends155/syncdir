@@ -4,7 +4,7 @@ This development build adds independent full-folder backups. Published v0.1.15 s
 
 ## First backup
 
-Start with disposable projects and a dedicated, empty destination on a local disk. For shared storage, verify your Windows account can read, create, rename and lock files on the share. Use a UNC path such as `\\NAS\Backups\ABB`. Validate your NAS before relying on it. No credentials belong in the file.
+Create a dedicated, empty destination folder on a local disk before starting. Test with disposable projects. For shared storage, verify your Windows account can read, create, rename and lock files on the share. Use a UNC path such as `\\NAS\Backups\ABB`. Validate your NAS before relying on it. No credentials belong in the file.
 
 1. Choose **Open Config** in the tray. Save a copy of your existing `%APPDATA%\syncdir\config.toml` outside all monitored folders.
 2. For **backup only**, replace the mirror settings with the first example. For **both**, append it after all existing mirror keys. For **sync only**, leave the existing file unchanged. Replace paths before starting. Keep sources, output folders, app settings and state trees separate.
@@ -68,7 +68,8 @@ retry_interval_seconds = 10
 - **Back Up Now** and **Back Up All Now** honor `skip_unchanged` (default true). An unchanged check verifies the previous copy before skipping. The last check can be newer than the last actual snapshot. **Force New Snapshot** requests a distinct verified copy even for identical content.
 - The default pattern gives `2026\December\SAGMill_12_26_2026`. Additional revisions have numeric suffixes. Templates accept `{year}`, `{YYYY}`, `{YY}`, `{MM}`, `{month_name}`, `{month_short}`, `{DD}`, `{weekday}`, `{HH}`, `{mm}`, `{ss}`, `{source_name}`, `{job_name}` and `{computer_name}`. Use safe relative names. Keep `.syncdir` and `Archive` reserved.
 - The global bandwidth cap is in decimal megabits per second. Zero means unlimited. Verification and copying transfer data multiple times and share the cap. The real-time mirror runs independently.
-- The local journal at `%LOCALAPPDATA%\syncdir\backup_state.db` tracks requests, scheduling and ownership. Keep its directory on a fixed local disk. The destination's `.syncdir` directory holds manifests, pending work and coordination files. Preserve both. Never clear them to bypass an ownership or recovery warning.
+- The local journal at `%LOCALAPPDATA%\syncdir\backup_state.db` tracks requests, scheduling and ownership. Keep its directory on a fixed local disk. Before publication, syncdir also saves the intended folder and manifest digest under `%LOCALAPPDATA%\syncdir\backup-intents`. The destination's `.syncdir` directory holds manifests, pending work and coordination files. Keep these records together with the backups. Missing or conflicting publication records can block recovery. Interrupted staging folders may remain and consume space. Never clear them to bypass an ownership or recovery warning.
+- If Windows cannot resolve the other configured roots, a backup may pause until syncdir can rule out overlapping paths. Check connectivity to all configured shares.
 - ZIP archival and retention policies are future features. Omit those tables. There is no automatic pruning of completed snapshots.
 
 ## Restore and limitations

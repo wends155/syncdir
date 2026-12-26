@@ -40,4 +40,23 @@ jobs:
         run: ./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe -DebugExe ./target/debug/syncdir.exe
       - name: Measure verified snapshots on disposable local storage
         run: |
-          cargo +stable test --locked --release --lib snapshot_storage_probe -- --ignored --nocapture
+          $build = cargo +stable test --locked --release --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.name -eq 'syncdir' -and $_.profile.test
+          })
+          if ($binary.Count -ne 1) { throw 'Expected one release-mode library test executable' }
+          $process = Start-Process -FilePath $binary[0].executable -ArgumentList @(
+            'snapshot_storage_probe', '--ignored', '--nocapture'
+          ) -NoNewWindow -PassThru
+          $peak = 0
+          $cpu = 0
+          while (!$process.WaitForExit(100)) {
+            $process.Refresh()
+            if (!$process.HasExited) {
+              $peak = [Math]::Max([long]$peak, [long]$process.PeakWorkingSet64)
+              $cpu = $process.TotalProcessorTime.TotalSeconds
+            }
+          }
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          Write-Host "Storage probe sampled peak working set $peak bytes, CPU $cpu seconds"

@@ -113,6 +113,28 @@ fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
 }
 
 fn validate_runtime(job: &Job) -> Result<(), String> {
+    // Missing leaves are valid for mirrors, but the nearest existing
+    // ancestor must be resolvable before we can prove path isolation.
+    for path in job
+        .protected
+        .iter()
+        .chain([&job.source_dir, &job.destination_dir])
+    {
+        let mut resolved = false;
+        for parent in path.ancestors() {
+            match parent.canonicalize() {
+                Ok(_) => {
+                    resolved = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Cannot verify root isolation for {}: {e}", job.id)),
+            }
+        }
+        if !resolved {
+            return Err(format!("Cannot verify root isolation for {}", job.id));
+        }
+    }
     validate_roles(job, &Win32NetworkResolver)
 }
 
@@ -312,6 +334,19 @@ impl ApplicationConfig {
         if let Some(c) = &self.sync {
             c.validate()?;
             crate::daemon::SyncDaemon::validate_target_loops(c, resolver)?;
+            if !self.jobs.is_empty() {
+                let internal = [Config::default_app_dir()?, state_dir()?];
+                if c.resolved_dest_dirs()
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain([c.source_dir()])
+                    .any(|p| internal.iter().any(|root| overlaps(p, root, resolver)))
+                {
+                    return Err(SyncError::validation(
+                        "Mirror folders must be separate from application settings, logs and backup state",
+                    ));
+                }
+            }
         } else if !self.jobs.iter().any(|j| j.enabled) {
             return Err(SyncError::validation(
                 "Configure a mirror or enable at least one backup job",

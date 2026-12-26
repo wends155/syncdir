@@ -32,6 +32,7 @@ struct Spec<'a> {
     skip_unchanged: bool,
     generation: &'a str,
     due: Option<DateTime<Utc>>,
+    state: Option<PathBuf>,
 }
 
 impl<'a> Spec<'a> {
@@ -45,6 +46,7 @@ impl<'a> Spec<'a> {
             skip_unchanged: job.skip_unchanged,
             generation,
             due,
+            state: None,
         }
     }
 }
@@ -64,6 +66,7 @@ pub(super) fn destination_identity(job: &Job) -> Result<String, String> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     job: &Job,
+    state: &Path,
     owner: &str,
     operation: &str,
     attempt: &str,
@@ -75,8 +78,10 @@ pub(super) fn execute(
     throttle: &mut dyn FnMut(usize) -> Result<(), String>,
 ) -> Result<(PathBuf, bool, String), String> {
     super::validate_runtime(job)?;
+    let mut spec = Spec::from_job(job, generation, due);
+    spec.state = Some(state.to_path_buf());
     run(
-        &Spec::from_job(job, generation, due),
+        &spec,
         Request {
             owner,
             operation,
@@ -153,6 +158,7 @@ struct Record {
     operation_id: String,
     attempt_id: String,
     intent: u32,
+    ordinal: u64,
     generation: String,
     source_id: Identity,
     destination_id: Identity,
@@ -165,6 +171,161 @@ struct Record {
     manifest_digest: String,
     manifest: Manifest,
     warning: String,
+}
+
+/// Local evidence of the last folder we authorized this operation to rename.
+/// It stays independent of the destination so missing share records cannot be
+/// mistaken for an untouched operation after an uncertain rename.
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct LocalIntent {
+    version: u16,
+    owner: String,
+    job_id: String,
+    operation_id: String,
+    attempt_id: String,
+    generation: String,
+    intent: u32,
+    ordinal: u64,
+    destination_id: Identity,
+    directory_id: Identity,
+    final_path: String,
+    manifest_digest: String,
+}
+
+impl From<&Record> for LocalIntent {
+    fn from(record: &Record) -> Self {
+        Self {
+            version: record.version,
+            owner: record.owner.clone(),
+            job_id: record.job_id.clone(),
+            operation_id: record.operation_id.clone(),
+            attempt_id: record.attempt_id.clone(),
+            generation: record.generation.clone(),
+            intent: record.intent,
+            ordinal: record.ordinal,
+            destination_id: record.destination_id.clone(),
+            directory_id: record.directory_id.clone(),
+            final_path: record.final_path.clone(),
+            manifest_digest: record.manifest_digest.clone(),
+        }
+    }
+}
+
+struct LocalIntents {
+    root: PathBuf,
+    job: PathBuf,
+    operation: PathBuf,
+    latest: Option<LocalIntent>,
+    _state_pins: Vec<Directory>,
+}
+
+impl LocalIntents {
+    fn open(
+        spec: &Spec<'_>,
+        request: &Request<'_>,
+        destination_id: &Identity,
+    ) -> Result<Self, String> {
+        let state = spec
+            .state
+            .as_ref()
+            .ok_or("blocked: backup has no local journal")?;
+        let state_pins =
+            paths::ancestors(state).map_err(|error| context("open local backup journal", error))?;
+        let root = state.join("backup-intents");
+        let job = root.join(spec.job_id);
+        let operation = job.join(request.operation);
+        let latest = if optional_metadata(&operation)?.is_some() {
+            let _pins = paths::ancestors(&operation)
+                .map_err(|error| context("open local backup intent directory", error))?;
+            let mut records = read_dir_paths(&operation)?;
+            records.sort_unstable();
+            records
+                .into_iter()
+                .rev()
+                .find(|path| {
+                    path.extension().and_then(|extension| extension.to_str()) != Some("tmp")
+                })
+                .map(|path| -> Result<LocalIntent, String> {
+                    let number = json_stem(&path)?
+                        .parse::<u32>()
+                        .map_err(|_| "blocked: invalid local publication intent number")?;
+                    let intent: LocalIntent = read_record(&path)?;
+                    if intent.version != VERSION
+                        || intent.intent == 0
+                        || intent.intent != number
+                        || intent.ordinal == 0
+                        || intent.job_id != spec.job_id
+                        || intent.operation_id != request.operation
+                        || intent.owner != request.owner
+                        || intent.generation != spec.generation
+                        || &intent.destination_id != destination_id
+                    {
+                        return Err("blocked: inconsistent local publication intent".into());
+                    }
+                    paths::published_relative(&intent.final_path)?;
+                    Ok(intent)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Self {
+            root,
+            job,
+            operation,
+            latest,
+            _state_pins: state_pins,
+        })
+    }
+
+    fn verify_destination(&self, destination: &Path) -> Result<(), String> {
+        let Some(local) = &self.latest else {
+            return Ok(());
+        };
+        let destination_receipt = destination
+            .join(paths::METADATA)
+            .join("pending")
+            .join(&local.job_id)
+            .join(&local.operation_id)
+            .join(intent_file(local.intent));
+        let remote: Record = optional_record(&destination_receipt)
+            .map_err(|error| format!("uncertain: cannot verify destination intent: {error}"))?
+            .ok_or("uncertain: destination intent is missing for the local backup operation")?;
+        if remote.status != "pending" || *local != LocalIntent::from(&remote) {
+            return Err(
+                "uncertain: destination intent conflicts with the local backup operation".into(),
+            );
+        }
+        if manifest_digest(&remote.manifest)? != local.manifest_digest {
+            return Err(
+                "uncertain: destination intent manifest differs from its local digest".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn matches(&self, record: &Record) -> bool {
+        self.latest.as_ref() == Some(&LocalIntent::from(record))
+    }
+
+    fn persist(&self, record: &Record) -> Result<(), String> {
+        let mut pins = Vec::new();
+        for path in [&self.root, &self.job, &self.operation] {
+            pins.push(
+                paths::create_or_open_directory(path)
+                    .map_err(|error| context("create local backup intent directory", error))?,
+            );
+        }
+        write_record(
+            &self.operation.join(intent_file(record.intent)),
+            &LocalIntent::from(record),
+        )
+        .map_err(|error| context("persist local publication intent", io::Error::other(error)))
+    }
+}
+
+fn intent_file(intent: u32) -> String {
+    format!("{intent:010}.json")
 }
 
 struct Store<'a> {
@@ -297,6 +458,7 @@ impl<'a> Store<'a> {
             || record.destination_id != self.destination_id
             || !paths::component(&record.attempt_id)
             || record.intent == 0
+            || record.ordinal == 0
             || (record.completed.is_some() != (status == "committed"))
         {
             return Err("blocked: inconsistent destination record".into());
@@ -332,6 +494,7 @@ impl<'a> Store<'a> {
     fn catalog(&self) -> Result<Vec<Record>, String> {
         let mut entries = Vec::new();
         for job_dir in read_dir_paths(&self.manifests)? {
+            let mut ordinals = std::collections::HashSet::new();
             let job = component_name(&job_dir)?;
             let _pin = paths::directory(&job_dir)
                 .map_err(|e| context("open job manifest directory", e))?;
@@ -342,6 +505,9 @@ impl<'a> Store<'a> {
                 let op = json_stem(&record_path)?;
                 let record: Record = read_record(&record_path)?;
                 self.validate_record(&record, job, op, "committed")?;
+                if !ordinals.insert(record.ordinal) {
+                    return Err("blocked: duplicate snapshot publication ordinal".into());
+                }
                 entries.push(record);
             }
         }
@@ -590,6 +756,7 @@ fn recover(
     store: &Store<'_>,
     spec: &Spec<'_>,
     request: &Request<'_>,
+    local: &LocalIntents,
     catalog: &[Record],
     cancel: &AtomicBool,
     throttle: &mut dyn FnMut(usize) -> Result<(), String>,
@@ -598,6 +765,11 @@ fn recover(
         .iter()
         .find(|entry| entry.job_id == spec.job_id && entry.operation_id == request.operation)
     {
+        if !local.matches(record) {
+            return Err(
+                "uncertain: committed snapshot does not match the local publication intent".into(),
+            );
+        }
         if record.owner != request.owner || record.generation != spec.generation {
             return Err(
                 "blocked: committed operation has a different owner or configuration generation"
@@ -671,6 +843,9 @@ fn recover(
                             "uncertain: published directory is owned by another job generation"
                                 .into(),
                         );
+                    }
+                    if !local.matches(&record) {
+                        return Err("uncertain: published folder does not match the local publication intent".into());
                     }
                     drop(final_owner);
                     return commit_final(store, record, cancel, throttle).map(Some);
@@ -808,13 +983,18 @@ fn run(
     {
         return Err("blocked: source and destination have overlapping directory identities".into());
     }
+    let local = LocalIntents::open(spec, &request, destination_id)?;
+    // Check before bootstrapping destination state. A wiped metadata tree must
+    // not be recreated if this operation already authorized a folder rename.
+    local.verify_destination(spec.destination)?;
     let store = Store::open(spec.destination)?;
     if &store.destination_id != destination_id {
         return Err("blocked: destination was remapped during startup".into());
     }
+    local.verify_destination(spec.destination)?;
     store.claim(spec.job_id, request.owner)?;
     let catalog = store.catalog()?;
-    if let Some(done) = recover(&store, spec, &request, &catalog, cancel, throttle)? {
+    if let Some(done) = recover(&store, spec, &request, &local, &catalog, cancel, throttle)? {
         return Ok(done);
     }
 
@@ -822,7 +1002,11 @@ fn run(
     let latest = catalog
         .iter()
         .filter(|record| record.job_id == spec.job_id)
-        .max_by_key(|record| (record.completed.as_deref(), record.operation_id.as_str()));
+        .max_by_key(|record| record.ordinal);
+    let ordinal = latest
+        .map_or(0, |record| record.ordinal)
+        .checked_add(1)
+        .ok_or("blocked: snapshot publication ordinals exhausted")?;
     let mut warnings = Vec::new();
     if let Some(latest) = latest {
         if latest.owner != request.owner {
@@ -897,6 +1081,7 @@ fn run(
         operation_id: request.operation.into(),
         attempt_id: request.attempt.into(),
         intent,
+        ordinal,
         generation: spec.generation.into(),
         source_id: source_id.clone(),
         destination_id: destination_id.clone(),
@@ -947,10 +1132,9 @@ fn run(
             ._lock
             .sync_all()
             .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
-        write_record(
-            &pending_op.join(format!("{:010}.json", record.intent)),
-            &record,
-        )?;
+        write_record(&pending_op.join(intent_file(record.intent)), &record)?;
+        local.persist(&record)?;
+        check_cancel(cancel).map_err(|error| error.to_string())?;
         let final_path = store
             .destination
             .join(paths::published_relative(&record.final_path)?);

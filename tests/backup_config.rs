@@ -65,3 +65,14 @@ fn reject_ambiguous_incomplete_or_unsafe_jobs() {
         assert!(load(&input).is_err(), "{input}");
     }
 }
+
+#[test]
+fn mirror_cannot_write_or_read_application_metadata_in_combined_mode() {
+    for variable in ["APPDATA", "LOCALAPPDATA"] {
+        let root = std::path::PathBuf::from(std::env::var_os(variable).unwrap()).join("syncdir");
+        for role in [r"C:\Mirror", r"D:\Mirror"] {
+            let config = format!("{}{JOB}", MIRROR.replace(role, &root.to_string_lossy()));
+            assert!(load(&config).is_err(), "{variable} via {role}");
+        }
+    }
+}

@@ -197,12 +197,54 @@ function Get-Inventory([string] $Path) {
 
 function Assert-Inventory([string] $Path, $Expected) {
     $actual = Get-Inventory $Path
-    if ($actual.Count -ne $Expected.Count) { throw 'An inventory has missing or extra entries.' }
+    if ($actual.Count -ne $Expected.Count) {
+        throw [IO.InvalidDataException]::new('An inventory has missing or extra entries.')
+    }
     foreach ($name in $Expected.Keys) {
         if (!$actual.ContainsKey($name) -or $actual[$name] -cne $Expected[$name]) {
-            throw "Incorrect file bytes or directory structure for fixture entry '$name'."
+            throw [IO.InvalidDataException]::new("Incorrect file bytes or directory structure for fixture entry '$name'.")
         }
     }
+}
+
+function Test-OfflineRestore($Expected) {
+    # The tray is stopped. Resolve the revision from committed metadata alone.
+    $history = Get-Inventory $destination
+    $offline = Join-Path $root 'offline.db'
+    [IO.File]::Move($journal, $offline)
+    try {
+        $metadata = Join-Path $destination '.syncdir/manifests/abb-test'
+        $revisions = @(foreach ($file in Get-ChildItem -LiteralPath $metadata -File -Filter '*.json') {
+            $record = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+            if ($record.status -ceq 'committed' -and $record.job_id -ceq 'abb-test' -and
+                $record.operation_id -ceq $file.BaseName -and $record.final_path -cmatch '^Project_[0-9]{2}\z') {
+                $record.final_path
+            }
+        })
+        if ($revisions.Count -ne 1) { throw 'Expected one recoverable suffixed revision.' }
+        $snapshot = Join-Path $destination $revisions[0]
+        foreach ($scenario in 'clean', 'changed', 'missing', 'extra', 'renamed', 'missing-empty-directory') {
+            $restore = Join-Path $root "restore-$scenario"
+            Copy-Item -LiteralPath $snapshot -Destination $restore -Recurse -Force
+            Assert-Inventory $restore $Expected
+            switch ($scenario) {
+                'clean' { $report.RestoreInventorySHA256 = Get-Inventory $restore }
+                'changed' { [IO.File]::WriteAllText("$restore/nested/abc.bin", 'abd') }
+                'missing' { [IO.File]::Delete("$restore/vide.txt") }
+                'extra' { [IO.File]::WriteAllText("$restore/extra.txt", 'extra') }
+                'renamed' { [IO.File]::Move("$restore/vide.txt", "$restore/other.txt") }
+                'missing-empty-directory' { [IO.Directory]::Delete("$restore/nested/empty") }
+            }
+            if ($scenario -eq 'clean') { continue }
+            try { Assert-Inventory $restore $Expected }
+            catch [IO.InvalidDataException] { continue }
+            throw "Restore verification accepted the damaged fixture '$scenario'."
+        }
+    } finally {
+        [IO.File]::Move($offline, $journal)
+    }
+    Assert-Inventory $destination $history
+    Add-Pass 'B26' 'Restored the suffixed revision without the journal. Rejected changed bytes, missing, extra and renamed files, and a missing empty directory.'
 }
 
 function Assert-Snapshots([int] $Count, $Expected) {
@@ -250,6 +292,7 @@ function Assert-Snapshots([int] $Count, $Expected) {
 function Test-Mirror([string] $Label) {
     $sourceFile = Join-Path $mirrorSource "$Label.txt"
     $targetFile = Join-Path $mirrorTarget "$Label.txt"
+    $latency = [Diagnostics.Stopwatch]::StartNew()
     [IO.File]::WriteAllText($sourceFile, [guid]::NewGuid().ToString())
     $hash = (Get-FileHash -LiteralPath $sourceFile).Hash
     $null = Wait-Until "mirror content for $Label" {
@@ -258,6 +301,8 @@ function Test-Mirror([string] $Label) {
             try { (Get-FileHash -LiteralPath $targetFile).Hash -eq $hash } catch [IO.IOException] { $false }
         }
     } 30
+    $latency.Stop()
+    if ($Label -eq 'concurrent') { $report.ConcurrentMirrorDelayMs = $latency.ElapsedMilliseconds }
 }
 
 function Test-Mode([switch] $Combined) {
@@ -366,7 +411,7 @@ time = "$checkTime"
             if (![IO.File]::Exists("$destination/.syncdir/manifests/abb-test/$($firstOperation.Name).json")) {
                 throw 'Interrupted snapshot did not resume with the original operation identity.'
             }
-            Add-Pass 'B12/B21' 'Mirror progressed during retry. Restart recovered one verified revision under the original operation ID.'
+            Add-Pass 'B12/B21' "Mirror content verified in $($report.ConcurrentMirrorDelayMs) ms during retry. Restart recovered one verified revision under the original operation ID."
         } else {
             if (Get-ChildItem -LiteralPath $root -Recurse -Force -Filter 'sigcache_*') {
                 throw 'Backup-only launch started the mirror cache.'
@@ -407,6 +452,7 @@ time = "$checkTime"
         if (Get-FixtureProcesses) { throw 'An orphan backup fixture is still running.' }
         Add-Pass 'B22' "$mode tray exited cleanly with no remaining writer."
 
+        if (!$Combined -and !$Smoke) { Test-OfflineRestore $expected }
         if ($Combined) {
             # Downgrade only with the saved legacy projection and the same disposable profile.
             $dbHash = (Get-FileHash -LiteralPath $journal).Hash

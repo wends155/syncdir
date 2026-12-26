@@ -23,6 +23,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let destination = root.path().join("Backup");
     fs::create_dir(&source).unwrap();
     fs::create_dir(&destination).unwrap();
+    fs::create_dir(root.path().join("state")).unwrap();
     (root, source, destination)
 }
 
@@ -36,6 +37,7 @@ fn spec<'a>(source: &'a Path, destination: &'a Path) -> Spec<'a> {
         skip_unchanged: true,
         generation: "generation",
         due: None,
+        state: Some(source.parent().unwrap().join("state")),
     }
 }
 
@@ -176,6 +178,65 @@ fn a_published_directory_recovers_exactly_once_after_lost_acknowledgement() {
             .count(),
         1
     );
+}
+
+#[test]
+fn lost_acknowledgement_and_damaged_remote_intent_cannot_publish_again() {
+    for missing in [true, false] {
+        let (_root, source, destination) = fixture();
+        fs::write(source.join("project.bin"), b"original").unwrap();
+        let spec = spec(&source, &destination);
+        STOP_AFTER_RENAME.with(|stop| stop.set(true));
+        assert!(
+            run(&spec, "owner", "interrupted", true)
+                .unwrap_err()
+                .starts_with("uncertain:")
+        );
+        let pending = destination.join(".syncdir/pending/project/interrupted/0000000001.json");
+        let expected = if missing {
+            fs::remove_file(&pending).unwrap();
+            "destination intent is missing"
+        } else {
+            let mut record: Record = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+            record.final_path.push_str("_99");
+            fs::write(pending, serde_json::to_vec(&record).unwrap()).unwrap();
+            "destination intent conflicts"
+        };
+        fs::write(source.join("project.bin"), b"new source").unwrap();
+        for _ in 0..2 {
+            let error = run(&spec, "owner", "interrupted", true).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(
+            fs::read(destination.join("2026/December/Project/project.bin")).unwrap(),
+            b"original"
+        );
+        assert!(!destination.join("2026/December/Project_02").exists());
+        assert!(
+            !destination
+                .join(".syncdir/manifests/project/interrupted.json")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn latest_snapshot_uses_commit_order_when_wall_clock_moved_backward() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"first contents").unwrap();
+    let spec = spec(&source, &destination);
+    run(&spec, "owner", "first", false).unwrap();
+    fs::write(source.join("project.bin"), b"second contents").unwrap();
+    let (second, _, _) = run(&spec, "owner", "second", false).unwrap();
+
+    let path = destination.join(".syncdir/manifests/project/second.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["completed"] = serde_json::Value::String("2000-01-01T00:00:00.000000000Z".to_owned());
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let (latest, created, _) = run(&spec, "owner", "unchanged", false).unwrap();
+    assert_eq!(latest, second);
+    assert!(!created);
 }
 
 #[test]
