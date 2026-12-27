@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)] [string] $TestRoot,
     [Parameter(Mandatory)] [string] $EvidenceDir,
     [Parameter(Mandatory, ParameterSetName = 'Full')] [string] $PreviousExe,
-    [Parameter(Mandatory, ParameterSetName = 'Package')] [switch] $Smoke
+    [Parameter(Mandatory, ParameterSetName = 'Package')] [switch] $Smoke,
+    [Parameter(ParameterSetName = 'Package')] [string] $LoopbackShare
 )
 
 Set-StrictMode -Version Latest
@@ -316,6 +317,10 @@ function Test-Mode([switch] $Combined) {
     $stagedExe = Join-Path $root 'Données de test/syncdir.exe'
     $project = Join-Path $root 'Project'
     $destination = Join-Path $root 'Snapshots'
+    if ($LoopbackShare) {
+        if ($LoopbackShare -notmatch '^syncdir-[0-9a-f-]{36}$') { throw 'Invalid loopback fixture' }
+        $destination = "\\localhost\$LoopbackShare\Traffic-$([guid]::NewGuid())"
+    }
     $sentinel = Join-Path $destination 'keep.txt'
     $mirrorSource = Join-Path $root 'Mirror source'
     $mirrorTarget = Join-Path $root 'Mirror target'
@@ -400,6 +405,7 @@ time = "$checkTime"
                 Assert-Live
                 [regex]::Matches((Get-LogText), 'Staging backup snapshot').Count -ge 2
             } 45
+            $retry = [Diagnostics.Stopwatch]::StartNew()
             Test-Mirror 'concurrent'
             if ((Get-LogText) -match 'Backup snapshot verified and committed') {
                 throw 'Mirror progress was not observed before the backup completed.'
@@ -408,6 +414,10 @@ time = "$checkTime"
         Wait-Results 1 0
         Assert-Snapshots 1 $expected
         if ($Combined) {
+            $report.RetryStageToVerificationMs = $retry.ElapsedMilliseconds
+            if ($LoopbackShare) {
+                Write-Host "SMB 16 Mbps, 8 MiB, retry stage to verification $($report.RetryStageToVerificationMs) ms, mirror $($report.ConcurrentMirrorDelayMs) ms"
+            }
             if (![IO.File]::Exists("$destination/.syncdir/manifests/abb-test/$($firstOperation.Name).json")) {
                 throw 'Interrupted snapshot did not resume with the original operation identity.'
             }
@@ -453,7 +463,7 @@ time = "$checkTime"
         Add-Pass 'B22' "$mode tray exited cleanly with no remaining writer."
 
         if (!$Combined -and !$Smoke) { Test-OfflineRestore $expected }
-        if ($Combined) {
+        if ($Combined -and !$Smoke) {
             # Downgrade only with the saved legacy projection and the same disposable profile.
             $dbHash = (Get-FileHash -LiteralPath $journal).Hash
             $history = Get-Inventory $destination
@@ -506,7 +516,7 @@ try {
         $baseline = (Get-Item -LiteralPath $PreviousExe).FullName
         $report.PreviousSHA256 = (Get-FileHash -LiteralPath $baseline).Hash
     }
-    Test-Mode
+    Test-Mode -Combined:([bool]$LoopbackShare)
     if (!$Smoke) { Test-Mode -Combined }
     $report.Outcome = 'Passed'
 } catch {

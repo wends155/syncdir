@@ -38,6 +38,23 @@ jobs:
           cargo +stable build --locked --release
       - name: Check Windows startup and CLI
         run: ./scripts/test-windows-startup.ps1 -ReleaseExe ./target/release/syncdir.exe -DebugExe ./target/debug/syncdir.exe
+      - name: Test isolated Windows loopback share
+        run: |
+          $build = cargo +stable test --locked --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.name -eq 'syncdir' -and $_.profile.test
+          })
+          if ($binary.Count -ne 1) { throw 'Expected one debug-mode library test executable' }
+          ./scripts/test-windows-smb.ps1 -TestBinary $binary[0].executable -Exe ./target/release/syncdir.exe -EvidenceDir ./evidence/smb
+      - name: Save SMB evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smb
+          path: evidence/smb/
+          if-no-files-found: warn
+          retention-days: 7
       - name: Measure verified snapshots on disposable local storage
         run: |
           $build = cargo +stable test --locked --release --lib --no-run --message-format=json
@@ -47,8 +64,8 @@ jobs:
           })
           if ($binary.Count -ne 1) { throw 'Expected one release-mode library test executable' }
           $process = Start-Process -FilePath $binary[0].executable -ArgumentList @(
-            'snapshot_storage_probe', '--ignored', '--nocapture'
-          ) -NoNewWindow -PassThru
+            'backup::snapshot::tests::snapshot_storage_probe', '--exact', '--ignored', '--nocapture'
+          ) -NoNewWindow -PassThru -RedirectStandardOutput ./probe.log
           $peak = 0
           $cpu = 0
           while (!$process.WaitForExit(100)) {
@@ -57,6 +74,11 @@ jobs:
               $peak = [Math]::Max([long]$peak, [long]$process.PeakWorkingSet64)
               $cpu = $process.TotalProcessorTime.TotalSeconds
             }
+          }
+          $log = Get-Content -Raw ./probe.log
+          Write-Host $log
+          if ($log -notmatch '1 passed' -or $log -notmatch 'files=1000 bytes=100000000 ' -or $log -notmatch 'files=1 bytes=1000000000 ') {
+            throw 'Storage probe evidence incomplete'
           }
           if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           Write-Host "Storage probe sampled peak working set $peak bytes, CPU $cpu seconds"

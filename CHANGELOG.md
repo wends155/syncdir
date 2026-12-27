@@ -10,7 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Independent scheduled project snapshots with daily, weekly and monthly local schedules, catch-up, per-job manual actions and a forced copy option. Backup-only and combined configurations use the same TOML file.
 - Separate local request journal, shared destination ownership records, verified full copies, content-based duplicate detection and configurable directory names and bandwidth limits.
-- Windows regression scenarios for backup-only operation, combined sync, interruption, reload and downgrade. See the [operator guide](docs/backups.md) for storage and restore limits.
+- Windows regression scenarios for backup-only operation, combined sync, interruption, reload, isolated SMB shares and downgrade. See the [operator guide](docs/backups.md) for storage and restore limits.
+
+### Fixed
+- Backup recovery now checks for missing publication history and lost destination locks. A damaged local journal or ambiguous workstation identity stops backup work for review.
 
 ## [v0.1.15] - 2026-12-25
 

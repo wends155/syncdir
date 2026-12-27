@@ -77,3 +77,9 @@ The package workflow uses `-Smoke` against the extracted binary. Review the JSON
 Run `cargo test --locked --lib journal_and_publication_crash_matrix` for the subprocess recovery drill. The test creates a temporary project for each boundary, exits the child without unwinding and starts the manager twice against the same state. Expect no copy before request acceptance and one verified copy afterward. The termination hooks compile only into tests.
 
 For the local storage probe, allow at least 3 GB of free space and run `cargo test --locked --release --lib snapshot_storage_probe -- --ignored --nocapture`. Compare elapsed time and logical payload I/O on equivalent machines. Windows CI also samples test-process memory and CPU. Run the desktop fixture separately for mirror latency under load. These synthetic measurements cannot predict NAS throughput.
+
+### Isolated SMB fixture
+
+Windows CI runs `scripts/test-windows-smb.ps1` on a disposable Windows runner. It needs an interactive desktop, PowerShell 7, SMB server cmdlets, a debug library test executable and the release application. The script uses a unique temporary share accessible to the runner identity and removes only that fixture. It exercises conflicting writers, three share interruptions, two fresh processes per recovery and a rate-limited combined run. No fault controls are present in the packaged executable.
+
+Check the `windows-smb` artifact and the workflow log for the outcome and cleanup. A blocked capability requires a Windows lab run. A successful local loopback still leaves two-host and NAS testing open. Use the [site acceptance record](docs/backup-acceptance.md) for M01 and M04.
