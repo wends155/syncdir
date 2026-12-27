@@ -78,6 +78,8 @@ fn transfer(
         check_cancel(cancel)?;
         let chunk = &buffer[..read];
         if let Some(output) = output.as_mut() {
+            #[cfg(test)]
+            super::test_hooks::check(super::test_hooks::Event::StageWrite)?;
             output.write_all(chunk)?;
             #[cfg(test)]
             super::crash_at("write");
@@ -256,6 +258,8 @@ impl Manifest {
                 }
                 Err(error) => return Err(error),
             }
+            #[cfg(test)]
+            super::test_hooks::check(super::test_hooks::Event::StageFlush(&into))?;
             output.sync_all()?;
             #[cfg(test)]
             super::crash_at("flush");

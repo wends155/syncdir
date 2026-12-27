@@ -1,20 +1,25 @@
 //! Local operation journal. Each transaction ends before the worker touches a destination.
 
 use super::super::Job;
+use super::super::snapshot::paths;
 use super::calendar::{Calendar, Slot};
 use super::{Outcome, REQUEST_CAPACITY, new_id};
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const APPLICATION_ID: i32 = 0x5344424b;
 const VERSION: i32 = 1;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 pub(super) struct Journal {
     connection: Connection,
     pub owner: String,
     _lock: File,
+    _directory_pins: Vec<paths::Directory>,
 }
 
 pub(super) struct Generation {
@@ -42,17 +47,32 @@ pub(super) struct History {
 
 impl Journal {
     pub(super) fn open(directory: &Path) -> Result<Self, String> {
-        fs::create_dir_all(directory)
-            .map_err(|error| format!("Prepare backup state directory: {error}"))?;
+        let directory = std::path::absolute(directory)
+            .map_err(|error| format!("Resolve backup state directory: {error}"))?;
+        let directory_pins = prepare_directory(&directory)?;
         let lock_path = directory.join("backup_state.lock");
-        regular_file(&lock_path)?;
+        let path = directory.join("backup_state.db");
+        let lock_exists = regular_file(&lock_path)?;
+        if !lock_exists {
+            if regular_file(&path)? {
+                return Err("Backup journal lock is missing and requires recovery".into());
+            }
+            match fs::symlink_metadata(directory.join("backup-intents")) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Inspect local backup intents: {error}")),
+                Ok(_) => return Err("Backup journal is missing and requires recovery".into()),
+            }
+            check_companions(&directory, false)?;
+        }
         let mut options = File::options();
-        options.write(true).create(true).truncate(false);
+        options.read(true).write(true).create_new(!lock_exists);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            // Keep the locked file at its original path until the writer drains.
+            options
+                .share_mode(3)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let lock = options
             .open(lock_path)
@@ -61,22 +81,22 @@ impl Journal {
             .metadata()
             .map_err(|error| format!("Inspect backup journal lock: {error}"))?;
         check_file(&metadata)?;
+        #[cfg(unix)]
+        check_link_count(&metadata)?;
+        #[cfg(windows)]
+        check_link_count(&lock)?;
         lock.try_lock()
             .map_err(|error| format!("Lock backup journal: {error}"))?;
-        for companion in [
-            "backup_state.db-journal",
-            "backup_state.db-wal",
-            "backup_state.db-shm",
-        ] {
-            regular_file(&directory.join(companion))?;
+        let database_exists = regular_file(&path)?;
+        if lock_exists != database_exists {
+            return Err("Backup journal and lock do not match and require recovery".into());
         }
-        let path = directory.join("backup_state.db");
-        let exists = regular_file(&path)?;
-        let mut connection = Connection::open_with_flags(
-            path,
-            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(db)?;
+        check_companions(&directory, database_exists)?;
+        let mut flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if database_exists {
+            flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
+        }
+        let mut connection = Connection::open_with_flags(path, flags).map_err(db)?;
         connection
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
             .map_err(db)?;
@@ -89,7 +109,7 @@ impl Journal {
         let tables: i64 = connection
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
             .map_err(db)?;
-        if !exists && version == 0 && application_id == 0 && tables == 0 {
+        if !database_exists && version == 0 && application_id == 0 && tables == 0 {
             initialize(&mut connection)?;
         } else if version != VERSION || application_id != APPLICATION_ID {
             return Err("Backup journal has an unsupported format".into());
@@ -101,8 +121,14 @@ impl Journal {
             return Err("Backup journal is damaged and requires recovery".into());
         }
         let owner: String = connection
-            .query_row("SELECT id FROM workstation", [], |row| row.get(0))
-            .map_err(db)?;
+            .query_row(
+                "SELECT id FROM workstation WHERE (SELECT count(*) FROM workstation) = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or("Backup journal workstation identity is missing or ambiguous")?;
         uuid::Uuid::parse_str(&owner)
             .map_err(|_| "Invalid backup journal workstation identity".to_owned())?;
         connection
@@ -115,6 +141,7 @@ impl Journal {
             connection,
             owner,
             _lock: lock,
+            _directory_pins: directory_pins,
         })
     }
 
@@ -180,28 +207,34 @@ impl Journal {
         let path = path
             .to_str()
             .ok_or_else(|| "Invalid backup destination path encoding".to_owned())?;
-        let key = if cfg!(windows) {
-            path.to_lowercase()
-        } else {
-            path.to_owned()
-        };
+        let key = destination_key(path);
         let tx = self.connection.transaction().map_err(db)?;
-        tx.execute(
-            "INSERT INTO destinations(path, identity) VALUES (?1, ?2) ON CONFLICT(path) DO NOTHING",
-            params![key, identity],
-        )
-        .map_err(db)?;
-        let recorded: String = tx
-            .query_row(
-                "SELECT identity FROM destinations WHERE path = ?1",
-                [key],
-                |row| row.get(0),
+        let mut known = false;
+        {
+            let mut statement = tx
+                .prepare("SELECT path, identity FROM destinations")
+                .map_err(db)?;
+            let mut bindings = statement.query([]).map_err(db)?;
+            while let Some(row) = bindings.next().map_err(db)? {
+                let recorded_path: String = row.get(0).map_err(db)?;
+                if destination_key(&recorded_path) == key {
+                    let recorded_identity: String = row.get(1).map_err(db)?;
+                    if recorded_identity != identity {
+                        return Err(
+                            "blocked: Backup destination identity changed and requires recovery"
+                                .into(),
+                        );
+                    }
+                    known = true;
+                }
+            }
+        }
+        if !known {
+            tx.execute(
+                "INSERT INTO destinations(path, identity) VALUES (?1, ?2)",
+                params![key, identity],
             )
             .map_err(db)?;
-        if recorded != identity {
-            return Err(
-                "blocked: Backup destination identity changed and requires recovery".into(),
-            );
         }
         tx.commit().map_err(db)
     }
@@ -320,6 +353,35 @@ impl Journal {
             )
             .optional()
             .map_err(db)
+    }
+
+    pub(super) fn previous_publication(
+        &self,
+        job_id: &str,
+        destination: &Path,
+    ) -> Result<Option<String>, String> {
+        let destination = destination_key(
+            destination
+                .to_str()
+                .ok_or("Invalid backup destination path encoding")?,
+        );
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT c.operation, json_extract(g.configuration, '$[1]')
+             FROM completions c JOIN requests r ON r.id = c.operation
+             JOIN generations g ON g.id = r.generation
+             WHERE g.job_id = ?1 AND c.created = 1 ORDER BY c.seq DESC",
+            )
+            .map_err(db)?;
+        let mut completed = statement.query([job_id]).map_err(db)?;
+        while let Some(row) = completed.next().map_err(db)? {
+            let configured: String = row.get(1).map_err(db)?;
+            if destination_key(&configured) == destination {
+                return row.get(0).map(Some).map_err(db);
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn begin_attempt(
@@ -484,6 +546,20 @@ fn encode_civil(civil: NaiveDateTime) -> String {
     civil.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+#[cfg(windows)]
+pub(super) fn destination_key(path: &str) -> String {
+    Path::new(&path.replace('/', "\\"))
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn destination_key(path: &str) -> String {
+    path.to_owned()
+}
+
 fn read_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
     row.get::<_, Option<i64>>(index)?
         .map(|value| DateTime::from_timestamp(value, 0).ok_or(rusqlite::Error::InvalidQuery))
@@ -506,28 +582,120 @@ fn read_slot(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Slot>> {
         .transpose()
 }
 
+fn prepare_directory(path: &Path) -> Result<Vec<paths::Directory>, String> {
+    let ancestors: Vec<_> = path.ancestors().filter(|p| p.is_absolute()).collect();
+    let mut pins = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors.into_iter().rev() {
+        let pinned = match paths::directory(ancestor) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(ancestor) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(format!("Create backup state directory: {error}")),
+                }
+                paths::directory(ancestor)
+            }
+            result => result,
+        };
+        pins.push(pinned.map_err(|error| format!("Open backup state directory: {error}"))?);
+    }
+    Ok(pins)
+}
+
+fn check_companions(directory: &Path, database_exists: bool) -> Result<(), String> {
+    for companion in [
+        "backup_state.db-journal",
+        "backup_state.db-wal",
+        "backup_state.db-shm",
+    ] {
+        if regular_file(&directory.join(companion))? && !database_exists {
+            return Err("Backup journal database is missing and requires recovery".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn regular_file(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             check_file(&metadata)?;
+            #[cfg(unix)]
+            check_link_count(&metadata)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_READ_ATTRIBUTES: u32 = 0x80;
+                let file = File::options()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                    .map_err(|error| format!("Open backup journal file: {error}"))?;
+                let opened = file
+                    .metadata()
+                    .map_err(|error| format!("Inspect backup journal file: {error}"))?;
+                check_file(&opened)?;
+                check_link_count(&file)?;
+            }
             Ok(true)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("Inspect backup journal file: {error}")),
     }
 }
 
 fn check_file(metadata: &fs::Metadata) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("Backup journal files cannot use reparse points".into());
-        }
+    if crate::sync::path_safety::is_reparse_or_symlink_meta(metadata) {
+        return Err("Backup journal files cannot use reparse points".into());
     }
     if !metadata.is_file() {
         return Err("Backup journal path does not identify a regular file".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_link_count(metadata: &fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.nlink() != 1 {
+        return Err("Backup journal files cannot use hard links".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_link_count(file: &File) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    struct HandleInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut HandleInformation) -> i32;
+    }
+
+    let mut info = std::mem::MaybeUninit::<HandleInformation>::uninit();
+    // SAFETY: file supplies a live handle and info matches BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(format!(
+            "Inspect backup journal links: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: the successful call filled the output buffer.
+    if unsafe { info.assume_init() }.number_of_links != 1 {
+        return Err("Backup journal files cannot use hard links".into());
     }
     Ok(())
 }

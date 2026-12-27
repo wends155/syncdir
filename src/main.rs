@@ -102,7 +102,8 @@ retry_interval_seconds = 10
 # [[backups]]
 # id = "project"
 # name = "Project"
-# source_dir = 'C:\Projects\Controller'
+# Use a dedicated folder of completed vendor backups or exports.
+# source_dir = 'C:\Exports\Controller'
 # destination_dir = '\\NAS\Backups'
 # [backups.schedule]
 # frequency = "monthly"

@@ -333,3 +333,28 @@ time="21:00"
     .unwrap();
     assert!(matches!(load_config(&path), Ok(Some(_))));
 }
+
+#[test]
+fn concurrent_first_launch_installs_exactly_one_complete_template() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let ready = std::sync::Barrier::new(8);
+    let creators = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    ready.wait();
+                    matches!(load_config(&path), Ok(None))
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| usize::from(t.join().unwrap()))
+            .sum::<usize>()
+    });
+    assert_eq!(creators, 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    assert!(load_config(&path).unwrap().is_some());
+    assert!(DEFAULT_CONFIG.contains(r"C:\Exports\Controller"));
+}

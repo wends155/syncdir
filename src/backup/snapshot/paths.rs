@@ -117,17 +117,17 @@ pub(super) fn metadata(path: &Path) -> io::Result<Metadata> {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Identity {
+pub(in crate::backup) struct Identity {
     volume: u64,
     file: [u8; 16],
 }
 
-pub(super) struct Directory {
+pub(in crate::backup) struct Directory {
     _pin: File,
-    pub(super) identity: Identity,
+    pub(in crate::backup) identity: Identity,
 }
 
-pub(super) fn directory(path: &Path) -> io::Result<Directory> {
+pub(in crate::backup) fn directory(path: &Path) -> io::Result<Directory> {
     if !metadata(path)?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -158,7 +158,7 @@ pub(super) fn directory(path: &Path) -> io::Result<Directory> {
     })
 }
 
-pub(super) fn ancestors(path: &Path) -> io::Result<Vec<Directory>> {
+pub(in crate::backup) fn ancestors(path: &Path) -> io::Result<Vec<Directory>> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

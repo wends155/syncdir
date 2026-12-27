@@ -51,6 +51,7 @@ See the [backup guide](docs/backups.md) for the development configuration and re
 | Locked file, changed source or incomplete scan | Confirm the vendor export finished and the complete source set is stable before retrying. Investigate empty sources and unexpected reductions before trusting the next revision. |
 | Offline, access denied or low space | Check the signed-in account, share availability, free space for a full copy and the destination root. Reconnect the same share. Do not repoint the drive while a job is pending. |
 | Pending or blocked recovery | Keep the journal, lock files, staging data, manifests and final folders intact. Stop competing writers. Record job and operation IDs from **View Logs** and confirm ownership and destination identity before recovery. Never manually promote a partial copy. |
+| Missing publication record or journal identity | Stop backup writers. Preserve the entire local state and destination metadata. Check the original share, its visibility and the workstation profile. Restore consistent evidence from a trusted copy with operator review. Deleting a lock or recreating an empty journal can break ownership. |
 | Exit or reload takes time | Let the current Windows I/O call return. Restore network availability. Do not launch a second writer against that share. |
 | Changed or disabled job | Old requests may be parked under the earlier configuration. Check job status and logs before requesting work under changed paths. |
 

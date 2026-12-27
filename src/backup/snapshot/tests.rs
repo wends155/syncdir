@@ -1,6 +1,11 @@
 use super::*;
 use std::io::Write;
 
+#[path = "inventory_tests.rs"]
+mod inventory;
+#[path = "storage_tests.rs"]
+mod storage;
+
 fn run(
     spec: &Spec<'_>,
     owner: &str,
@@ -325,6 +330,7 @@ fn journaled_destination_identity_rejects_an_empty_remapped_root() {
             operation: "operation",
             attempt: "attempt",
             destination_id: Some(&expected),
+            previous_publication: None,
             force: false,
         },
         &AtomicBool::new(false),
@@ -434,4 +440,98 @@ fn snapshot_storage_probe() {
             start.elapsed().as_millis()
         );
     }
+}
+
+#[test]
+fn disappearing_commit_cannot_make_an_older_snapshot_look_current() {
+    for damage in ["ordinal", "receipt", "manifest", "both", "tree"] {
+        let (_root, source, destination) = fixture();
+        let spec = spec(&source, &destination);
+        let payload = source.join("export");
+        fs::write(&payload, b"A").unwrap();
+        let a = run(&spec, "owner", "first", false).unwrap().0;
+        fs::write(&payload, b"B").unwrap();
+        let b = run(&spec, "owner", "second", false).unwrap().0;
+        fs::write(&payload, b"A").unwrap();
+        match damage {
+            "tree" => fs::rename(destination.join(".syncdir"), destination.join("parked")).unwrap(),
+            "ordinal" => {
+                let path = destination.join(".syncdir/manifests/project/first.json");
+                let mut first: Record = read_record(&path).unwrap();
+                first.ordinal = 3;
+                fs::write(path, serde_json::to_vec(&first).unwrap()).unwrap();
+            }
+            "receipt" => fs::remove_dir_all(
+                spec.state
+                    .as_ref()
+                    .unwrap()
+                    .join("backup-intents/project/second"),
+            )
+            .unwrap(),
+            _ => {
+                fs::remove_file(destination.join(".syncdir/manifests/project/second.json"))
+                    .unwrap();
+                if damage == "both" {
+                    fs::remove_dir_all(destination.join(".syncdir/pending/project/second"))
+                        .unwrap();
+                }
+            }
+        }
+        for attempt in ["one", "two"] {
+            let result = super::run(
+                &spec,
+                Request {
+                    owner: "owner",
+                    operation: "third",
+                    attempt,
+                    previous_publication: Some("second"),
+                    destination_id: None,
+                    force: false,
+                },
+                &AtomicBool::new(false),
+                &mut |_| Ok(()),
+                || Ok(()),
+            );
+            assert!(
+                matches!(result, Err(ref error) if error.starts_with("blocked:")),
+                "{result:?}"
+            );
+        }
+        if damage == "tree" {
+            assert!(!destination.join(".syncdir").exists());
+        }
+        assert_eq!(fs::read(a.join("export")).unwrap(), b"A");
+        assert_eq!(fs::read(b.join("export")).unwrap(), b"B");
+    }
+}
+
+#[test]
+fn interrupted_receipt_retry_can_reconcile_the_prior_staged_intent() {
+    use super::test_hooks::{Event, with_hook};
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("export"), b"export").unwrap();
+    let spec = spec(&source, &destination);
+    for fail_local in [false, true] {
+        let local = spec.state.clone().unwrap();
+        let error = with_hook(
+            move |event| match event {
+                Event::Publish(_) if !fail_local => Err(io::ErrorKind::PermissionDenied.into()),
+                Event::MetadataPersist(path) if fail_local && path.starts_with(&local) => {
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+                _ => Ok(()),
+            },
+            || run(&spec, "owner", "interrupted", true),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty());
+    }
+    let first = run(&spec, "owner", "interrupted", true).unwrap().0;
+    let second = run(&spec, "owner", "interrupted", true).unwrap().0;
+    assert_eq!(first, second);
+    assert_eq!(fs::read(first.join("export")).unwrap(), b"export");
+    assert_eq!(
+        Store::open(&destination).unwrap().catalog().unwrap().len(),
+        1
+    );
 }

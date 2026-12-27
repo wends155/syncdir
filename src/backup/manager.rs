@@ -5,6 +5,11 @@ mod journal;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(super) fn pause_at(boundary: &str) {
+    tests::pause_at(boundary);
+}
+
 use self::journal::{Generation, History, Journal, Pending};
 use super::{Job, Settings, snapshot, validate_runtime, yield_to_sync};
 use chrono::{DateTime, Local, Utc};
@@ -53,6 +58,7 @@ struct Work {
     job: Job,
     generation: String,
     attempt: String,
+    previous_publication: Option<String>,
 }
 
 struct Finished {
@@ -91,6 +97,7 @@ struct Controller {
     retry_deadlines: HashMap<String, Instant>,
     last_job: String,
     running: Option<String>,
+    io_cancel_requested: bool,
 }
 
 pub(super) fn deactivate_existing(state_dir: &Path) -> Result<(), String> {
@@ -152,6 +159,7 @@ impl Manager {
             retry_deadlines: HashMap::new(),
             last_job: String::new(),
             running: None,
+            io_cancel_requested: false,
         };
         let worker_handle = thread::Builder::new()
             .name("backup-controller".into())
@@ -242,9 +250,13 @@ impl Handle {
         } else {
             format!(" | {warning}")
         };
+        let activity = if status.activity == "Running" && self.cancelled.load(Ordering::Acquire) {
+            "Waiting for backup worker to stop"
+        } else {
+            &status.activity
+        };
         format!(
-            "{} | Last check {} | Last snapshot {} | Next due {}{parked}{warning}",
-            status.activity,
+            "{activity} | Last check {} | Last snapshot {} | Next due {}{parked}{warning}",
             display_time(last_check),
             display_time(last_snapshot),
             display_time(status.next),
@@ -269,9 +281,13 @@ impl Worker {
         let (sender, work) = mpsc::sync_channel::<Work>(1);
         let (finished, results) = mpsc::sync_channel(1);
         let worker_cancelled = cancelled.clone();
+        #[cfg(test)]
+        let pause = tests::take_pause();
         let thread = thread::Builder::new()
             .name("backup-worker".into())
             .spawn(move || {
+                #[cfg(test)]
+                tests::install_pause(pause);
                 let mut limiter = Limiter::new(limit, Instant::now());
                 while let Ok(work) = work.recv() {
                     let result = run_snapshot(
@@ -313,12 +329,30 @@ impl Drop for Worker {
         self.cancelled.store(true, Ordering::Release);
         self.sender.take();
         self.results.take();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("Backup snapshot thread failed");
+        if let Some(thread) = self.thread.take() {
+            #[cfg(windows)]
+            while !thread.is_finished() {
+                cancel_synchronous_io(&thread);
+                thread::sleep(CANCEL_INTERVAL);
+            }
+            if thread.join().is_err() {
+                tracing::error!("Backup snapshot thread failed");
+            }
         }
     }
+}
+
+#[cfg(windows)]
+fn cancel_synchronous_io(thread: &JoinHandle<()>) -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelSynchronousIo(thread: RawHandle) -> i32;
+    }
+
+    // SAFETY: The borrowed join handle stays alive for this call.
+    unsafe { CancelSynchronousIo(thread.as_raw_handle()) != 0 }
 }
 
 impl Controller {
@@ -348,7 +382,21 @@ impl Controller {
             if !self.handle.cancelled.load(Ordering::Acquire) {
                 self.reconcile()?;
             } else if self.running.is_none() {
+                if let Ok(mut status) = self.handle.status.write() {
+                    for state in status
+                        .values_mut()
+                        .filter(|state| state.activity == "Running")
+                    {
+                        state.activity = "Stopped".into();
+                    }
+                }
                 return Ok(());
+            } else {
+                // Retry cancellation while the worker can still enter synchronous I/O.
+                #[cfg(windows)]
+                if let Some(thread) = &self.worker.thread {
+                    self.io_cancel_requested |= cancel_synchronous_io(thread);
+                }
             }
             match inbox.recv_timeout(CONTROL_INTERVAL) {
                 Ok(command) => {
@@ -500,11 +548,15 @@ impl Controller {
             && self.jobs.get(&request.job_id).is_some_and(|other| {
                 let left = &other.job.destination_dir;
                 let right = &entry.job.destination_dir;
-                left == right
-                    || cfg!(windows)
-                        && left
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&right.to_string_lossy())
+                #[cfg(windows)]
+                {
+                    journal::destination_key(&left.to_string_lossy())
+                        == journal::destination_key(&right.to_string_lossy())
+                }
+                #[cfg(not(windows))]
+                {
+                    left == right
+                }
             })
     }
 
@@ -513,6 +565,9 @@ impl Controller {
             .jobs
             .get(&request.job_id)
             .ok_or_else(|| "Backup job disappeared".to_owned())?;
+        let previous_publication = self
+            .journal
+            .previous_publication(&request.job_id, &entry.job.destination_dir)?;
         let attempt = self.journal.begin_attempt(&request.id, now)?;
         let job_id = request.job_id.clone();
         self.worker.send(Work {
@@ -520,6 +575,7 @@ impl Controller {
             job: entry.job.clone(),
             generation: entry.generation.id.clone(),
             attempt,
+            previous_publication,
         })?;
         self.last_job.clone_from(&job_id);
         if let Ok(mut status) = self.handle.status.write()
@@ -574,7 +630,13 @@ impl Controller {
                     state.next = entry.generation.next.map(|slot| slot.utc);
                 }
             }
-            Err(error) if is_interrupted(&error, self.handle.cancelled.load(Ordering::Acquire)) => {
+            Err(error)
+                if is_interrupted(
+                    &error,
+                    self.handle.cancelled.load(Ordering::Acquire),
+                    self.io_cancel_requested,
+                ) =>
+            {
                 self.journal.interrupt(operation_id, &work.attempt, now)?;
             }
             Err(error) => {
@@ -646,6 +708,10 @@ fn run_snapshot(
         yield_to_sync();
         let now = Instant::now();
         let until = now + limiter.charge(transferred, now);
+        #[cfg(test)]
+        if now < until {
+            pause_at("throttle");
+        }
         while let Some(wait) = until
             .checked_duration_since(Instant::now())
             .filter(|wait| !wait.is_zero())
@@ -658,6 +724,7 @@ fn run_snapshot(
     snapshot::execute(
         &work.job,
         state,
+        work.previous_publication.as_deref(),
         owner,
         &work.request.id,
         &work.attempt,
@@ -672,14 +739,15 @@ fn run_snapshot(
 
 // A cancellation may carry a copy/scan context. Never erase a recovery
 // fence if the stop arrived during verification after a rename.
-fn is_interrupted(error: &str, stopping: bool) -> bool {
+fn is_interrupted(error: &str, stopping: bool, io_cancel_requested: bool) -> bool {
     stopping
         && !error.starts_with("uncertain:")
         && !error.starts_with("blocked:")
-        && error
-            .rsplit(": ")
-            .next()
-            .is_some_and(|cause| cause.eq_ignore_ascii_case("backup cancelled"))
+        && (io_cancel_requested
+            || error
+                .rsplit(": ")
+                .next()
+                .is_some_and(|cause| cause.eq_ignore_ascii_case("backup cancelled")))
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {

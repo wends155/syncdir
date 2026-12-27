@@ -105,11 +105,54 @@ fn aliases(path: &Path, resolver: &dyn NetworkResolver) -> Vec<PathBuf> {
         .collect()
 }
 
+// A local directory and its SMB export can have unrelated canonical names.
+// Compare directory handles as well, including a not-yet-created leaf below
+// the nearest existing parent. Sharing only a common ancestor is safe.
+fn physical_overlap(a: &Path, b: &Path) -> bool {
+    fn existing(path: &Path) -> Option<(snapshot::paths::Directory, &Path)> {
+        for parent in path.ancestors().filter(|p| p.is_absolute()) {
+            match snapshot::paths::directory(parent) {
+                Ok(pin) => return Some((pin, parent)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+    let (Some((left, l)), Some((right, r))) = (existing(a), existing(b)) else {
+        return false;
+    };
+    if left.identity == right.identity {
+        let suffix = |path: &Path, parent: &Path| {
+            PathBuf::from(
+                path.strip_prefix(parent)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_uppercase(),
+            )
+        };
+        let x = suffix(a, l);
+        let y = suffix(b, r);
+        return x.starts_with(&y) || y.starts_with(&x);
+    }
+    let ancestor = |root: &snapshot::paths::Directory, child: &Path| {
+        child
+            .ancestors()
+            .skip(1)
+            .filter(|p| p.is_absolute())
+            .any(|path| {
+                snapshot::paths::directory(path).is_ok_and(|pin| root.identity == pin.identity)
+            })
+    };
+    (a == l && ancestor(&left, r)) || (b == r && ancestor(&right, l))
+}
+
 fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
     let right = aliases(b, resolver);
     aliases(a, resolver)
         .iter()
         .any(|a| right.iter().any(|b| a.starts_with(b) || b.starts_with(a)))
+        || physical_overlap(a, b)
 }
 
 #[cfg(windows)]
@@ -517,5 +560,36 @@ time="01:00"
         job.protected.clear();
         job.writers.push(PathBuf::from(r"C:\Engineering\target"));
         assert!(validate_roles(&job, &resolver).is_err());
+    }
+}
+
+#[cfg(test)]
+mod legacy_projection {
+    use super::*;
+
+    #[test]
+    fn archived_template_and_multiple_destinations_preserve_mirror_settings() {
+        // Archived verbatim from the v0.1.15 startup template.
+        let template = include_str!("../../tests/fixtures/v0.1.15.toml").replace("\r\n", "\n");
+        let multi = template.replace(
+            r#"dest_dir = "C:\\path\\to\\destination""#,
+            r#"dest_dirs = ['D:\First', '\\server\share\Second']"#,
+        );
+        assert_ne!(template, multi);
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("config.toml");
+        for (input, count) in [(template, 1), (multi, 2)] {
+            std::fs::write(&path, &input).unwrap();
+            let legacy = Config::load(&path).unwrap();
+            let application = ApplicationConfig::load(&path).unwrap();
+            assert!(application.jobs.is_empty());
+            let mirror = application.sync.unwrap();
+            assert_eq!(mirror.resolved_dest_dirs().len(), count);
+            assert_eq!(
+                toml::to_string(&legacy).unwrap(),
+                toml::to_string(&mirror).unwrap()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        }
     }
 }

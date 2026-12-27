@@ -1,7 +1,11 @@
 //! Strict inventory and idempotent, destination-side snapshot publication.
 
 mod manifest;
-mod paths;
+pub(in crate::backup) mod paths;
+#[cfg(all(test, windows))]
+mod smb;
+#[cfg(test)]
+mod test_hooks;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +72,7 @@ pub(super) fn destination_identity(job: &Job) -> Result<String, String> {
 pub(super) fn execute(
     job: &Job,
     state: &Path,
+    previous_publication: Option<&str>,
     owner: &str,
     operation: &str,
     attempt: &str,
@@ -88,6 +93,7 @@ pub(super) fn execute(
             operation,
             attempt,
             destination_id: Some(destination_id),
+            previous_publication,
             force,
         },
         cancel,
@@ -113,6 +119,7 @@ fn execute_snapshot(
             operation,
             attempt: &attempt,
             destination_id: None,
+            previous_publication: None,
             force,
         },
         cancel,
@@ -126,6 +133,7 @@ struct Request<'a> {
     operation: &'a str,
     attempt: &'a str,
     destination_id: Option<&'a str>,
+    previous_publication: Option<&'a str>,
     force: bool,
 }
 
@@ -337,7 +345,7 @@ struct Store<'a> {
     pending: PathBuf,
     manifests: PathBuf,
     groups: PathBuf,
-    _lock: File,
+    lock: File,
     _pins: Vec<Directory>,
 }
 
@@ -400,7 +408,7 @@ impl<'a> Store<'a> {
             pending,
             manifests,
             groups,
-            _lock: lock,
+            lock,
             _pins: pins,
         })
     }
@@ -439,6 +447,15 @@ impl<'a> Store<'a> {
             )?;
         }
         Ok(())
+    }
+
+    fn validate_lock(&self) -> Result<(), String> {
+        #[cfg(test)]
+        test_hooks::check(test_hooks::Event::LockValidation)
+            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+        self.lock
+            .sync_all()
+            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))
     }
 
     fn manifest_path(&self, job: &str, operation: &str) -> PathBuf {
@@ -689,9 +706,15 @@ fn write_record<T: Serialize>(path: &Path, record: &T) -> Result<(), String> {
     );
     serde_json::to_writer(&mut output, record)
         .map_err(|e| format!("write destination metadata: {e}"))?;
+    #[cfg(test)]
+    test_hooks::check(test_hooks::Event::MetadataFlush(path))
+        .map_err(|e| context("flush destination record", e))?;
     output
         .flush()
         .map_err(|e| context("flush destination record", e))?;
+    #[cfg(test)]
+    test_hooks::check(test_hooks::Event::MetadataPersist(path))
+        .map_err(|e| context("persist destination record", e))?;
     output
         .get_ref()
         .sync_all()
@@ -740,10 +763,7 @@ fn commit_final(
     if !actual.matches(&record.manifest) {
         return Err("uncertain: published folder no longer matches the prepared inventory".into());
     }
-    store
-        ._lock
-        .sync_all()
-        .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+    store.validate_lock()?;
     record.status = "committed".to_owned();
     #[cfg(test)]
     crash_at("verified");
@@ -755,6 +775,7 @@ fn commit_final(
     .map_err(|error| format!("uncertain: cannot commit destination metadata: {error}"))?;
     #[cfg(test)]
     crash_at("committed");
+    store.validate_lock()?;
     tracing::info!(
         job_id = %record.job_id,
         operation_id = %record.operation_id,
@@ -802,6 +823,7 @@ fn recover(
         {
             return Err("uncertain: committed operation no longer verifies".into());
         }
+        store.validate_lock()?;
         return Ok(Some((final_path, true, record.warning.clone())));
     }
 
@@ -842,6 +864,19 @@ fn recover(
                 let final_matches =
                     final_owner.as_ref().map(|pin| &pin.identity) == Some(&record.directory_id);
                 if stage.is_some() && !final_matches {
+                    // A retry can persist a new remote intent and fail before
+                    // persisting its local counterpart. Check the earlier
+                    // receipt too, but only after proving this attempt stayed
+                    // staged. Missing evidence still fences publication.
+                    if job == spec.job_id
+                        && operation == request.operation
+                        && local
+                            .latest
+                            .as_ref()
+                            .is_some_and(|prior| intent > prior.intent)
+                    {
+                        continue;
+                    }
                     local_intent_still_staged |= local.matches(&record);
                     break;
                 }
@@ -1006,6 +1041,36 @@ fn run(
     // Check before bootstrapping destination state. A wiped metadata tree must
     // not be recreated if this operation already authorized a folder rename.
     local.verify_destination(spec.destination)?;
+    // A successful prior operation rules out an empty destination. Check
+    // before bootstrapping, then check the listing again under the root lock.
+    let prior = if let Some(previous) = request.previous_publication {
+        if !paths::component(previous) {
+            return Err("blocked: invalid journaled operation identifier".into());
+        }
+        let path = spec
+            .destination
+            .join(paths::METADATA)
+            .join("manifests")
+            .join(spec.job_id)
+            .join(format!("{previous}.json"));
+        let record: Record = optional_record(&path)?
+            .ok_or("blocked: last journaled publication missing from destination")?;
+        let receipt = local.job.join(previous).join(intent_file(record.intent));
+        let intent: LocalIntent = optional_record(&receipt)?
+            .ok_or("blocked: last journaled publication missing its local receipt")?;
+        if record.operation_id != previous
+            || record.job_id != spec.job_id
+            || record.owner != request.owner
+            || record.destination_id != *destination_id
+            || record.status != "committed"
+            || LocalIntent::from(&record) != intent
+        {
+            return Err("blocked: previous publication conflicts with the journal".into());
+        }
+        Some(intent)
+    } else {
+        None
+    };
     let store = Store::open(spec.destination)?;
     if &store.destination_id != destination_id {
         return Err("blocked: destination was remapped during startup".into());
@@ -1013,6 +1078,19 @@ fn run(
     local.verify_destination(spec.destination)?;
     store.claim(spec.job_id, request.owner)?;
     let catalog = store.catalog()?;
+    if let Some(prior) = prior {
+        // The current operation may already have committed on the share
+        // before its local transaction was interrupted.
+        let previous = catalog
+            .iter()
+            .filter(|r| r.job_id == spec.job_id && r.operation_id != request.operation)
+            .max_by_key(|r| r.ordinal);
+        if previous.map(LocalIntent::from).as_ref() != Some(&prior) {
+            return Err(
+                "blocked: destination history differs from the last local publication".into(),
+            );
+        }
+    }
     if let Some(done) = recover(&store, spec, &request, &local, &catalog, cancel, throttle)? {
         return Ok(done);
     }
@@ -1036,6 +1114,7 @@ fn run(
                 if !source.matches(&source_manifest(spec.source, cancel, throttle)?) {
                     return Err("source changed while checking for an unchanged snapshot".into());
                 }
+                store.validate_lock()?;
                 tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Backup verified unchanged");
                 let path = store
                     .destination
@@ -1063,6 +1142,9 @@ fn run(
     source
         .materialize(spec.source, &staging, cancel, throttle)
         .map_err(|error| context("copy source into staging", error))?;
+    #[cfg(test)]
+    test_hooks::check(test_hooks::Event::StageVerify(&staging))
+        .map_err(|error| context("verify staging inventory", error))?;
     let staged = Manifest::scan(&staging, cancel, throttle)
         .map_err(|error| context("verify staging inventory", error))?;
     let rescanned = source_manifest(spec.source, cancel, throttle)?;
@@ -1149,10 +1231,7 @@ fn run(
             .intent
             .checked_add(1)
             .ok_or("blocked: publication intent numbers exhausted")?;
-        store
-            ._lock
-            .sync_all()
-            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+        store.validate_lock()?;
         write_record(&pending_op.join(intent_file(record.intent)), &record)?;
         #[cfg(test)]
         crash_at("pending");
@@ -1163,7 +1242,14 @@ fn run(
         let final_path = store
             .destination
             .join(paths::published_relative(&record.final_path)?);
-        match paths::rename_exclusive(&staging, &final_path) {
+        store.validate_lock()?;
+        #[cfg(not(test))]
+        let publication = paths::rename_exclusive(&staging, &final_path);
+        #[cfg(test)]
+        let publication = test_hooks::check(test_hooks::Event::Publish(&final_path))
+            .and_then(|()| paths::rename_exclusive(&staging, &final_path))
+            .and_then(|()| test_hooks::check(test_hooks::Event::Published(&final_path)));
+        match publication {
             Ok(()) => {
                 #[cfg(test)]
                 crash_at("rename");
@@ -1190,10 +1276,11 @@ fn run(
     Err("blocked: snapshot name suffixes exhausted".into())
 }
 
-// Only the disposable child process in the crash matrix selects a boundary.
-// Exit without unwinding so the OS releases all outstanding handles.
+// Test workers can pause here. Crash fixtures exit without unwinding so the
+// OS releases all outstanding handles.
 #[cfg(test)]
 pub(super) fn crash_at(boundary: &str) {
+    super::manager::pause_at(boundary);
     if std::env::var("SYNCDIR_UNIT_CRASH").as_deref() == Ok(boundary) {
         std::process::exit(71);
     }

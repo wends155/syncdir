@@ -1,11 +1,15 @@
 use super::calendar::Calendar;
-use super::{Journal, Limiter, REQUEST_CAPACITY, retry_delay};
+use super::{Journal, Limiter, Manager, REQUEST_CAPACITY, retry_delay};
 use crate::backup::{Job, Schedule};
 use chrono::{
     Duration as CalendarDuration, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset,
     TimeZone, Utc,
 };
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn job(id: &str) -> Job {
@@ -32,6 +36,90 @@ fn utc(year: i32, month: u32, day: u32, hour: u32) -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(year, month, day, hour, 0, 0).unwrap()
 }
 
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) struct Pause {
+    boundary: &'static str,
+    reached: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+thread_local! {
+    static IO_PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) };
+}
+
+pub(super) fn take_pause() -> Option<Pause> {
+    IO_PAUSE.take()
+}
+
+pub(super) fn install_pause(pause: Option<Pause>) {
+    IO_PAUSE.replace(pause);
+}
+
+pub(super) fn pause_at(boundary: &str) {
+    let pause = IO_PAUSE.with(|slot| {
+        if slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.boundary == boundary)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(Pause {
+        reached, release, ..
+    }) = pause
+    {
+        let _ = reached.send(());
+        let _ = release.recv_timeout(TEST_TIMEOUT);
+    }
+}
+
+fn block_worker_at(boundary: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached, at_boundary) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    install_pause(Some(Pause {
+        boundary,
+        reached,
+        release: released,
+    }));
+    (at_boundary, release)
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(
+            start.elapsed() < TEST_TIMEOUT,
+            "timed out waiting for backup"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fixture_job(root: &Path, id: &str) -> Job {
+    let mut spec = job(id);
+    spec.source_dir = root.join(format!("input-{id}"));
+    spec.destination_dir = root.join(format!("output-{id}"));
+    for directory in [&spec.source_dir, &spec.destination_dir] {
+        fs::create_dir(directory).unwrap();
+    }
+    fs::write(spec.source_dir.join("project"), vec![42u8; 400_000]).unwrap();
+    fs::write(spec.destination_dir.join("foreign"), b"preserve").unwrap();
+    spec
+}
+
+fn publication_count(spec: &Job) -> usize {
+    let prefix = spec.source_dir.file_name().unwrap().to_str().unwrap();
+    fs::read_dir(&spec.destination_dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .count()
+}
+
 #[test]
 fn monthly_clamps_without_drifting_and_never_replays_consumed_days() {
     let mut job = job("grinder");
@@ -49,6 +137,26 @@ fn monthly_clamps_without_drifting_and_never_replays_consumed_days() {
     assert_eq!(
         march.civil.date(),
         NaiveDate::from_ymd_opt(2028, 3, 31).unwrap()
+    );
+}
+
+#[test]
+fn weekly_slot_skips_consumed_occurrence_after_backward_clock_step() {
+    let mut spec = job("mill");
+    spec.schedule.frequency = "weekly".into();
+    spec.schedule.day_of_week = Some("Monday".into());
+    let calendar = Calendar::parse(&spec.schedule).unwrap();
+    let now = utc(2026, 12, 4, 9);
+    let first = calendar.next(&Utc, now, None).unwrap();
+    assert_eq!(
+        first.utc,
+        utc(2026, 12, 7, 2) + CalendarDuration::minutes(30)
+    );
+    let following = calendar.next(&Utc, now, Some(first.civil)).unwrap();
+    assert_eq!(following.utc, first.utc + CalendarDuration::weeks(1));
+    assert_eq!(
+        calendar.next(&Utc, first.utc, None).unwrap().utc,
+        following.utc
     );
 }
 
@@ -224,6 +332,36 @@ fn local_destination_binding_survives_restart_and_rejects_remap() {
     journal.bind_destination(&destination, "server-a").unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_destination_binding_matches_legacy_path_spellings() {
+    let root = tempfile::tempdir().unwrap();
+    drop(Journal::open(root.path()).unwrap());
+    let db = rusqlite::Connection::open(root.path().join("backup_state.db")).unwrap();
+    for legacy in ["d:/backup/mill/", "\\\\nas/share/backups/"] {
+        db.execute(
+            "INSERT INTO destinations(path, identity) VALUES (?1, 'server-a')",
+            [legacy],
+        )
+        .unwrap();
+    }
+    let mut journal = Journal::open(root.path()).unwrap();
+    for path in [r"D:\BACKUP\Mill", r"\\NAS\share\backups"] {
+        assert!(
+            journal
+                .bind_destination(Path::new(path), "server-b")
+                .is_err()
+        );
+        journal
+            .bind_destination(Path::new(path), "server-a")
+            .unwrap();
+    }
+    let bindings: u32 = db
+        .query_row("SELECT count(*) FROM destinations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(bindings, 2);
+}
+
 #[test]
 fn disabled_period_is_not_replayed() {
     let root = tempfile::tempdir().unwrap();
@@ -252,16 +390,15 @@ fn stopping_keeps_unpublished_work_pending_but_preserves_recovery_fences() {
         "inventory: backup cancelled",
         "copy: Backup cancelled",
     ] {
-        assert!(super::is_interrupted(error, true));
-        assert!(!super::is_interrupted(error, false));
+        assert!(super::is_interrupted(error, true, false));
+        assert!(!super::is_interrupted(error, false, false));
     }
-    for error in [
-        "uncertain: backup cancelled",
-        "blocked: backup cancelled",
-        "write failed",
-    ] {
-        assert!(!super::is_interrupted(error, true));
+    for error in ["uncertain: backup cancelled", "blocked: backup cancelled"] {
+        assert!(!super::is_interrupted(error, true, false));
+        assert!(!super::is_interrupted(error, true, true));
     }
+    assert!(!super::is_interrupted("write failed", true, false));
+    assert!(super::is_interrupted("write failed", true, true));
 }
 
 #[test]
@@ -318,6 +455,286 @@ fn damaged_journal_and_competing_opener_do_not_reset_ownership() {
     std::fs::write(&db, b"invalid database").unwrap();
     assert!(Journal::open(root.path()).is_err());
     assert_eq!(std::fs::read(&db).unwrap(), b"invalid database");
+}
+
+#[test]
+fn future_or_ambiguous_journal_leaves_evidence_untouched() {
+    for (mutation, expected) in [
+        ("PRAGMA user_version = 99", "unsupported format"),
+        ("DELETE FROM workstation", "workstation identity"),
+        (
+            "INSERT INTO workstation(id) VALUES ('bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb')",
+            "workstation identity",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut journal = Journal::open(root.path()).unwrap();
+        let generation = journal.configure(&[job("mill")], now).unwrap().remove(0);
+        let operation = journal.request(&generation.id, true, now).unwrap();
+        journal.begin_attempt(&operation, now).unwrap();
+        drop(journal);
+
+        let path = root.path().join("backup_state.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(mutation).unwrap();
+        drop(db);
+        let evidence = fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let result = Journal::open(root.path());
+            assert!(
+                result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.contains(expected)),
+                "{mutation} yielded {:?}",
+                result.err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), evidence, "{mutation}");
+        }
+    }
+}
+
+#[test]
+fn missing_state_leaves_remaining_ownership_evidence_untouched() {
+    for (missing, retained) in [
+        ("backup_state.lock", "backup_state.db"),
+        ("backup_state.db", "backup_state.lock"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        drop(Journal::open(root.path()).unwrap());
+        let lost = root.path().join(missing);
+        let existing = root.path().join(retained);
+        fs::rename(&lost, root.path().join("displaced")).unwrap();
+        let evidence = fs::read(&existing).unwrap();
+        for _ in 0..2 {
+            assert!(Journal::open(root.path()).is_err(), "missing {missing}");
+            assert!(!lost.exists());
+            assert_eq!(fs::read(&existing).unwrap(), evidence);
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let intents = root.path().join("backup-intents");
+    fs::create_dir(&intents).unwrap();
+    fs::write(intents.join("foreign"), b"preserve").unwrap();
+    assert!(Journal::open(root.path()).is_err());
+    assert!(!root.path().join("backup_state.db").exists());
+    assert!(!root.path().join("backup_state.lock").exists());
+    assert_eq!(fs::read(intents.join("foreign")).unwrap(), b"preserve");
+}
+
+#[test]
+fn hard_linked_state_leaves_foreign_files_untouched() {
+    for name in [
+        "backup_state.lock",
+        "backup_state.db",
+        "backup_state.db-journal",
+        "backup_state.db-wal",
+        "backup_state.db-shm",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        drop(Journal::open(&state).unwrap());
+        let state_file = state.join(name);
+        let foreign = root.path().join("foreign");
+        if !state_file.exists() {
+            fs::write(&state_file, b"preserve").unwrap();
+        }
+        fs::hard_link(&state_file, &foreign).unwrap();
+        let evidence = fs::read(&foreign).unwrap();
+        for _ in 0..2 {
+            let error = Journal::open(&state).err();
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("hard links")),
+                "{name} yielded {error:?}"
+            );
+            assert_eq!(fs::read(&foreign).unwrap(), evidence);
+            assert_eq!(fs::read(&state_file).unwrap(), evidence);
+        }
+    }
+}
+
+#[test]
+fn offline_attempts_yield_to_scheduled_manual_and_forced_work() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let offline = fixture_job(root.path(), "a");
+    let due = fixture_job(root.path(), "b");
+    let manual = fixture_job(root.path(), "c");
+    fs::rename(&offline.destination_dir, root.path().join("offline")).unwrap();
+    let jobs = vec![offline.clone(), due.clone(), manual.clone()];
+    let now = Utc::now();
+    let mut journal = Journal::open(&state).unwrap();
+    let generations = journal.configure(&jobs, now).unwrap();
+    let offline_request = journal.request(&generations[0].id, false, now).unwrap();
+    let slot = generations[1]
+        .calendar
+        .next(&chrono::Local, now - CalendarDuration::days(2), None)
+        .unwrap();
+    assert!(slot.utc < now);
+    journal.set_next(&generations[1].id, &slot).unwrap();
+    let scheduled = journal
+        .enqueue_slot(&generations[1].id, &slot, now)
+        .unwrap();
+    let normal = journal.request(&generations[1].id, false, now).unwrap();
+    let force = journal.request(&generations[1].id, true, now).unwrap();
+    let other_job = journal.request(&generations[2].id, false, now).unwrap();
+    drop(journal);
+
+    let manager = Manager::start(jobs, Default::default(), state.clone()).unwrap();
+    let handle = manager.handle();
+    wait_until(|| {
+        handle.status("a").starts_with("Retry")
+            && handle.latest("c").is_some()
+            && publication_count(&due) == 2
+    });
+    // The published directory can appear before verification and the journal commit.
+    wait_until(|| handle.status("b").starts_with("Idle"));
+    assert!(handle.latest("a").is_none());
+    drop(manager);
+
+    let journal = Journal::open(&state).unwrap();
+    let pending = journal.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, offline_request);
+    assert_eq!(pending[0].failures, 1);
+    assert!(pending[0].retry_at.is_some());
+    let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+    let mut statement = db
+        .prepare("SELECT operation, created FROM completions ORDER BY seq")
+        .unwrap();
+    let completed: Vec<(String, bool)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        completed,
+        vec![
+            (scheduled, true),
+            (other_job, true),
+            (normal, false),
+            (force, true)
+        ]
+    );
+    for spec in [&due, &manual] {
+        let path = handle.latest(&spec.id).unwrap();
+        assert_eq!(fs::read(path.join("project")).unwrap(), vec![42u8; 400_000]);
+        assert_eq!(
+            fs::read(spec.destination_dir.join("foreign")).unwrap(),
+            b"preserve"
+        );
+    }
+    assert_eq!(
+        fs::read(root.path().join("offline/foreign")).unwrap(),
+        b"preserve"
+    );
+}
+
+#[test]
+fn shutdown_waits_for_blocked_copy_or_rename_and_restarts_once() {
+    for boundary in ["write", "receipt", "rename", "throttle"] {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let spec = fixture_job(root.path(), "mill");
+        let (reached, release) = block_worker_at(boundary);
+        let mut settings = crate::backup::Settings::default();
+        if boundary == "throttle" {
+            settings.bandwidth_limit_mbps = 1;
+        }
+        let manager = Manager::start(vec![spec.clone()], settings, state.clone()).unwrap();
+        let handle = manager.handle();
+        handle.request(&spec.id, true).unwrap();
+        reached.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(handle.status(&spec.id).starts_with("Running"), "{boundary}");
+        assert!(handle.latest(&spec.id).is_none(), "{boundary}");
+        assert_eq!(publication_count(&spec), usize::from(boundary == "rename"));
+
+        let stop = std::thread::spawn(move || drop(manager));
+        wait_until(|| handle.cancelled.load(Ordering::Acquire));
+        let stopping = handle.status(&spec.id);
+        let refused = handle.request(&spec.id, true);
+        let replacement = Manager::start(vec![spec.clone()], Default::default(), state.clone());
+        let blocked = !stop.is_finished();
+        release.send(()).unwrap();
+        stop.join().unwrap();
+
+        assert!(
+            stopping.starts_with("Waiting for backup worker to stop"),
+            "{boundary}: {stopping}"
+        );
+        assert!(refused.is_err(), "{boundary}");
+        assert!(replacement.is_err(), "{boundary}");
+        assert!(blocked, "{boundary}");
+
+        let pending = Journal::open(&state).unwrap().pending().unwrap();
+        assert_eq!(pending.len(), 1, "{boundary}");
+        assert!(pending[0].force);
+        if boundary == "rename" {
+            assert!(
+                pending[0]
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("uncertain:")
+            );
+            let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+            db.execute(
+                "UPDATE requests SET retry_at = 0 WHERE id = ?1",
+                [&pending[0].id],
+            )
+            .unwrap();
+        } else {
+            assert_eq!(pending[0].failures, 0, "{boundary}");
+            assert!(pending[0].retry_at.is_none(), "{boundary}");
+        }
+
+        for _ in 0..2 {
+            let manager =
+                Manager::start(vec![spec.clone()], Default::default(), state.clone()).unwrap();
+            let handle = manager.handle();
+            wait_until(|| handle.latest(&spec.id).is_some());
+            assert_eq!(publication_count(&spec), 1, "{boundary}");
+            let published = handle.latest(&spec.id).unwrap();
+            assert_eq!(
+                fs::read(published.join("project")).unwrap(),
+                vec![42u8; 400_000]
+            );
+            assert_eq!(
+                fs::read(spec.destination_dir.join("foreign")).unwrap(),
+                b"preserve"
+            );
+            drop(manager);
+            assert!(Journal::open(&state).unwrap().pending().unwrap().is_empty());
+            let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+            let completion: String = db
+                .query_row("SELECT operation FROM completions", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(completion, pending[0].id);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn journal_holds_lock_path_and_its_ancestors_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("parent").join("state");
+    let journal = Journal::open(&state).unwrap();
+    let lock = state.join("backup_state.lock");
+    let displaced = root.path().join("displaced");
+    for path in [&lock, &state, &root.path().join("parent")] {
+        assert!(fs::rename(path, &displaced).is_err(), "{path:?}");
+        assert!(!displaced.exists());
+        assert!(Journal::open(&state).is_err());
+    }
+    drop(journal);
+    fs::rename(&lock, &displaced).unwrap();
+    fs::rename(&displaced, &lock).unwrap();
+    Journal::open(&state).unwrap();
 }
 
 #[test]
