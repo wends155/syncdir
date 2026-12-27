@@ -2,6 +2,14 @@
 
 This development build adds independent full-folder backups. Published v0.1.15 supports real-time mirrors only. A mirror updates its destination in place. A backup creates a separate dated folder you can open in Explorer. No scheduled backup removes a completed folder. Allow space for every revision plus an in-progress copy and metadata.
 
+## Choose a source
+
+For ABB Compact Control Builder and GE PAC Machine Edition, keep using your established built-in backup or export procedure. By default, point each job at a dedicated folder containing the **completed output** for one project. Keep all companion files together. Finish exporting outside the monitored folder and place the complete set there before the scheduled copy.
+
+Syncdir copies the entire configured folder. It never starts either application, generates exports, checks their age or imports projects. A successful check can reflect an old export. Confirm the export date separately. The dated folder records the snapshot date.
+
+For an optional working-folder copy, configure a separate job with its own ID and destination. Use a stable source and keep the vendor backup procedure in place. Existing jobs keep their configured paths.
+
 ## First backup
 
 Create a dedicated, empty destination folder on a local disk before starting. Test with disposable projects. For shared storage, verify your Windows account can read, create, rename and lock files on the share. Use a UNC path such as `\\NAS\Backups\ABB`. Validate your NAS before relying on it. No credentials belong in the file.
@@ -9,7 +17,7 @@ Create a dedicated, empty destination folder on a local disk before starting. Te
 1. Choose **Open Config** in the tray. Save a copy of your existing `%APPDATA%\syncdir\config.toml` outside all monitored folders.
 2. For **backup only**, replace the mirror settings with the first example. For **both**, append it after all existing mirror keys. For **sync only**, leave the existing file unchanged. Replace paths before starting. Keep sources, output folders, app settings and state trees separate.
 3. Choose **Reload Config**. A rejected configuration leaves the running instance in place. Open **Backups** and choose the project's **Back Up Now** to get an immediate first snapshot. The scheduler begins with the next future slot.
-4. Check **View Logs**, then **Open Latest Backup**. Compare the files and open a separate restored copy before relying on a backup.
+4. Check **View Logs**, then **Open Latest Backup**. Verify a separate restored copy against its manifest.
 
 ### Backup tables
 
@@ -23,7 +31,7 @@ retry_interval_minutes = 15
 id = "abb-sagmill"
 name = "ABB SAG Mill"
 enabled = true
-source_dir = 'C:\ABB\Programs\SAGMill'
+source_dir = 'C:\ABB\Exports\SAGMill'
 destination_dir = 'D:\Backups\ABB'
 skip_unchanged = true
 folder_pattern = "{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}"
@@ -36,7 +44,7 @@ time = "22:00"
 [[backups]]
 id = "ge-crusher"
 name = "GE Crusher"
-source_dir = 'C:\GE\Projects\Crusher'
+source_dir = 'C:\GE\Exports\Crusher'
 destination_dir = 'D:\Backups\GE'
 
 [backups.schedule]
@@ -76,7 +84,7 @@ retry_interval_seconds = 10
 
 1. Choose **Open Backup Location**. Match the desired revision with its completed record under `.syncdir\manifests\<job-id>`. Never recover from a staging directory. A folder alone is insufficient proof of completion after a crash.
 2. Copy the complete folder to a new, clean location outside all sync and backup roots. Leave the original backup intact. Compare every relative path, file size, empty directory and file BLAKE3 digest with the manifest. A BLAKE3 utility such as `b3sum` can check individual files. Investigate extra or missing entries.
-3. Open the restored copy offline in the appropriate ABB Compact Control Builder or GE PAC Machine Edition version. Check dependencies, references and offline compilation. Keep tests disconnected from production controllers.
+3. Filesystem recovery ends after the inventory matches. Any application restore is optional and belongs to authorized engineers following the existing vendor procedure in an isolated environment. Never overwrite a live project or connect to a production controller for this check.
 
 Two source scans and independent destination reads detect many concurrent edits. They cannot guarantee a consistent application database. A project may require a vendor export or dependencies outside the folder. Avoid saving or building during the copy. Do not rely on preservation of ACLs, alternate streams, link relationships or other NTFS-specific attributes. Unsupported or locked files can prevent publication. Protect writable shares with independent NAS snapshots or offline copies.
 

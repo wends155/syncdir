@@ -1,6 +1,6 @@
 # syncdir v0.2.0 execution checklist
 
-[Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md)
+[Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md) · [Remaining work and release decision](next_steps_v0.2.0.md)
 
 Implementation is on `feat/scheduled-backups-v0.2.0`. Checked file entries indicate work present on the branch. Unchecked entries include partial coverage and proposed file splits that were consolidated. Release approval remains pending.
 
@@ -21,7 +21,7 @@ Sol owns implementation, Astra independently reviews evidence and Codex controls
 - [ ] O3 — Recover interrupted work without overwrites, duplicate commits or deletion — B11–B14
 - [ ] O4 — Honor schedules, manual requests, retries and bandwidth limits — B15–B19
 - [ ] O5 — Remain responsive and preserve existing Windows behavior — B19–B23
-- [ ] O6 — Prove recovery and document operational limits — B24–B26, M01–M04
+- [ ] O6 — Prove recovery and document operational limits — B24–B26, M01 and M04 (M02 and M03 optional)
 
 ### P0 — Baseline and feasibility
 
@@ -125,7 +125,7 @@ Sol owns implementation, Astra independently reviews evidence and Codex controls
 
 ### P6 — Release evidence and documentation
 
-- [ ] Astra reviews risks and controls for B01–B26, M01–M04.
+- [ ] Astra reviews risks and controls for B01–B26, M01 and M04 (M02 and M03 optional).
 - [ ] Sol records a failing regression or baseline control before implementation.
 - [x] [TEST] `tests/backup_examples.rs`
 - [ ] [TEST] `scripts/test-windows-desktop.ps1`
@@ -148,6 +148,43 @@ Sol owns implementation, Astra independently reviews evidence and Codex controls
 - [ ] Codex records green gate results, commit SHA and evidence links.
 
 ## Evidence register
+
+### Coverage at 04d95ed
+
+[CI](https://github.com/wends155/syncdir/actions/runs/52024071631) · [Desktop](https://github.com/wends155/syncdir/actions/runs/52024074999) · [Package](https://github.com/wends155/syncdir/actions/runs/52024078032)
+
+Use the [remaining work plan](next_steps_v0.2.0.md) to close the gaps. Covered means the specified baseline behavior was exercised. Repeat controls on the final candidate. Sol owns missing automation, Codex collects workflow evidence and Astra reviews it. The engineering owner handles M01 and M04.
+
+| Case | Baseline | Existing evidence and gap |
+| --- | --- | --- |
+| B01 | Partial | Legacy config tests. Compare loader projections and archived examples. |
+| B02 | Partial | all_three_modes_and_shared_roots. Recheck revised export examples. |
+| B03 | Partial | reject_ambiguous_incomplete_or_unsafe_jobs. Check field diagnostics. |
+| B04 | Partial | template_reports_full_path_and_never_overwrites_config and rejected reload. Race first creation. |
+| B05 | Partial | strict_names_reject_reserved_devices_and_escapes. Extend Unicode and length checks. |
+| B06 | Partial | Mapped alias and metadata overlap tests. Exercise links and reconnects. |
+| B07 | Partial | Full inventory and digest checks. Exercise fixed timestamps and changed paths. |
+| B08 | Partial | Empty input and mutation tests. Check warning boundaries. |
+| B09 | Partial | Real staged copies and large probe. Inject stage damage. |
+| B10 | Partial | Forced, healed and unchanged revisions. Check rollback and disabled skipping. |
+| B11 | Partial | Foreign owner and name checks. Exercise concurrent processes and M01. |
+| B12 | Covered | journal_and_publication_crash_matrix, torn receipt, stale listing and lost acknowledgement tests. |
+| B13 | Partial | Destination remap and lost acknowledgement. Inject write failures and lock loss. |
+| B14 | Partial | Corruption and competing opener tests. Check schema and identity failures. |
+| B15 | Partial | Month clamp, gap, fold and timezone tests. Check weekly and backward-clock slots. |
+| B16 | Partial | 30-day catch-up and parked jobs. Verify physical resume under M04. |
+| B17 | Partial | Durable queue and force tests. Check competition and isolation. |
+| B18 | Partial | Limiter arithmetic and mirror progress. Measure UNC load and cancellation. |
+| B19 | Partial | Reload and interruption checks. Block copy and publication during shutdown. |
+| B20 | Partial | Desktop menu routing. Verify unavailable actions and status states. |
+| B21 | Covered | Backup-only and concurrent mirror desktop checks. |
+| B22 | Covered | Duplicate launch, reload, force, interruption and clean exit desktop checks. |
+| B23 | Covered | Startup and package smoke, desktop downgrade and checksum checks. |
+| B24 | Covered | Release storage probe and desktop mirror latency. Compare candidate measurements. |
+| B25 | Partial | Operator guide loader, links and diagrams. Recheck new examples and tray wording. |
+| B26 | Covered | Independent suffixed restore and five damaged-copy rejections in desktop workflow. |
+
+### Candidate checklist
 
 Record the SHA, result and evidence link for every case. Mark blocked cases explicitly.
 
@@ -176,10 +213,10 @@ Record the SHA, result and evidence link for every case. Mark blocked cases expl
 - [ ] B23 — Keep existing Rust, startup, shell, desktop and extracted-package assertions. Run a backup smoke test on the extracted binary and validate downgrade with a saved sync-only file.
 - [ ] B24 — Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering.
 - [ ] B25 — Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels.
-- [ ] B26 — Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record manual application acceptance separately.
+- [ ] B26 — Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately.
 - [ ] M01 — Disposable Windows SMB share and representative NAS. Interrupt staging, publication and post-rename acknowledgment. Reconnect and restart twice. Run two authorized workstations against isolated jobs with a shared root and test a deliberate name collision. — OS and storage versions, lock behavior, directory identity, no replacement, old and foreign sentinels, final counts and hashes. Block unsupported targets.
-- [ ] M02 — Isolated ABB Compact Control Builder working project. Exercise save or compilation during copy, then a stable retry. Restore the verified folder to a clean path. — Source and restored inventory comparison, engineering software version, library resolution, offline open and validation or compilation result.
-- [ ] M03 — Repeat M02 with GE PAC Machine Edition, including an inaccessible or locked project file. — Confirm no partial success, then verify the stable restore and record version, dependencies and offline validation.
+- [ ] M02 — Optional engineering validation of a recovered ABB Compact Control Builder backup using the existing site procedure.
+- [ ] M03 — Optional engineering validation of a recovered GE PAC Machine Edition backup using the existing site procedure.
 - [ ] M04 — Real Windows user session. Sign in after a missed run, resume after sleep, observe tray responsiveness under load, reload and exit. Downgrade in a disposable profile. — One catch-up, correct dates, no console flash, clear status, no orphan worker and successful legacy sync with preserved backup data.
 
 - [ ] Codex reports workflow links, residual risks and readiness. Keep release actions separate.

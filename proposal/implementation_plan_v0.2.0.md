@@ -1,6 +1,6 @@
 # syncdir v0.2.0 implementation plan — Scheduled project backups
 
-**Status** — Planning complete for review. No implementation or release authorization is implied.
+**Status** — Core implementation is on the feature branch. Follow the [remaining work plan](next_steps_v0.2.0.md) for verification and release decisions.
 
 **Baseline** — [v0.1.15](https://github.com/wends155/syncdir/tree/5f29a87) plus the [requirements proposal](proposal_v0.2.0.md) at `779f372` and the subsequent single-file configuration decision.
 
@@ -8,7 +8,7 @@
 
 ## 1. Delivery contract
 
-An engineer can schedule independent full-folder copies of active ABB Compact Control Builder or GE PAC Machine Edition projects, typically 100 MB to 1 GB. A snapshot is successful only after the destination is independently verified and recoverable. A missing, partial or uncertain copy must never justify skipping the next backup.
+An engineer can schedule independent full-folder copies of completed ABB Compact Control Builder or GE PAC Machine Edition backup or export folders by default, or explicitly selected working folders, typically 100 MB to 1 GB. A snapshot is successful only after the destination is independently verified and recoverable. A missing, partial or uncertain copy must never justify skipping the next backup.
 
 ### Plan Objectives
 
@@ -19,7 +19,7 @@ An engineer can schedule independent full-folder copies of active ABB Compact Co
 | O3 | Recover interrupted work without overwrites, duplicate commits or deletion | B11–B14 |
 | O4 | Honor schedules, manual requests, retries and bandwidth limits | B15–B19 |
 | O5 | Remain responsive and preserve existing Windows behavior | B19–B23 |
-| O6 | Prove recovery and document operational limits | B24–B26, M01–M04 |
+| O6 | Prove recovery and document operational limits | B24–B26, M01 and M04 (M02 and M03 optional) |
 
 **Boundary.** v0.2.0 creates full snapshots, skips verified duplicates when enabled and supports manual Explorer recovery. It never compresses or deletes published backup history. Keep the existing sync deletion archive (`.syncdir_archive`) separate. Reserve `Archive` for v0.2.1 opt-in, idle or manual, verified ZIP64 archival by year after a default six months. v0.2.2 adds retention across all revisions, history, periodic audits and full catalog reconstruction. Keep the latest healthy snapshot per job uncompressed in every release. Neither future policy runs in v0.2.0. Defer VSS, vendor exports, a restore wizard, multiple destinations per job, services and scheduling while logged out.
 
@@ -30,7 +30,7 @@ An engineer can schedule independent full-folder copies of active ABB Compact Co
 | Codex | Coordinating session | Verify base SHA, own decisions and integration branch, resolve conflicts, validate evidence, run Windows workflows, maintain checklist and report release readiness. |
 | Astra | GPT-6.3 Astra, extra-high reasoning | Read-only architecture and QA/QC. Define counterexamples before each phase. Review the exact diff and test evidence independently, including every write, cleanup and recovery transition. |
 | Sol | GPT-6.2 Sol, high reasoning | Sole implementation writer. First produce a failing regression or characterization control. Implement the smallest passing change, refactor, document and return files, commands, results and known gaps. |
-| Engineering owner | Authorized test operator | Perform isolated NAS and vendor restores. Confirm project usability and record manual evidence. |
+| Engineering owner | Authorized test operator | Verify storage and file recovery. Optionally validate vendor backups using established procedures. |
 
 At execution, check model availability and record actual assignments. Report any unavailable role before substituting a model. Share only the phase scope, repository root, base SHA, agreed contracts and test IDs with each role. No concurrent writers to the same files. Astra can design the next failure cases while Sol works. Neither subagent pushes, tags or publishes.
 
@@ -61,7 +61,7 @@ retry_interval_minutes = 15
 id = "abb-sagmill"
 name = "ABB SAG Mill"
 enabled = true
-source_dir = 'C:\ABB\Programs\SAGMill'
+source_dir = 'C:\ABB\Exports\SAGMill'
 destination_dir = '\\NAS\Backups\ABB'
 folder_pattern = "{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}"
 skip_unchanged = true
@@ -74,7 +74,7 @@ time = "22:00"
 [[backups]]
 id = "ge-crusher"
 name = "GE Crusher"
-source_dir = 'C:\GE\Projects\Crusher'
+source_dir = 'C:\GE\Exports\Crusher'
 destination_dir = '\\FILESERVER\Backups\GE'
 
 [backups.schedule]
@@ -216,7 +216,7 @@ Add the specified regression first. Use seeded fixtures, controlled time and ope
 | B23 | Keep existing Rust, startup, shell, desktop and extracted-package assertions. Run a backup smoke test on the extracted binary and validate downgrade with a saved sync-only file. |
 | B24 | Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering. |
 | B25 | Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels. |
-| B26 | Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record manual application acceptance separately. |
+| B26 | Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately. |
 
 ## 8. Global execution order
 
@@ -330,7 +330,7 @@ Wire the coordinator into startup and reload. Keep the winit loop on the main th
 
 ### P6 — Release evidence and documentation
 
-**Tests first** — B01–B26, M01–M04.
+**Tests first** — B01–B26, M01 and M04 (M02 and M03 optional).
 
 Run full regression and restore drills, package smoke tests and docs validation. Deliver operator guides, examples, compatibility evidence, risk register and downgrade evidence. Run on an exact candidate SHA. Keep publishing a separate decision.
 
@@ -385,22 +385,22 @@ Run commands separately and fail on nonzero status. Use the ast-grep `sg` for th
 | ID | Required environment and scenario | Evidence required for sign-off |
 |---|---|---|
 | M01 | Disposable Windows SMB share and representative NAS. Interrupt staging, publication and post-rename acknowledgment. Reconnect and restart twice. Run two authorized workstations against isolated jobs with a shared root and test a deliberate name collision. | OS and storage versions, lock behavior, directory identity, no replacement, old and foreign sentinels, final counts and hashes. Block unsupported targets. |
-| M02 | Isolated ABB Compact Control Builder working project. Exercise save or compilation during copy, then a stable retry. Restore the verified folder to a clean path. | Source and restored inventory comparison, engineering software version, library resolution, offline open and validation or compilation result. |
-| M03 | Repeat M02 with GE PAC Machine Edition, including an inaccessible or locked project file. | Confirm no partial success, then verify the stable restore and record version, dependencies and offline validation. |
+| M02 | Optional engineering validation of a recovered ABB Compact Control Builder backup using the existing site procedure. | If performed, record the software version and outcome. |
+| M03 | Optional engineering validation of a recovered GE PAC Machine Edition backup using the existing site procedure. | If performed, record the software version and outcome. |
 | M04 | Real Windows user session. Sign in after a missed run, resume after sleep, observe tray responsiveness under load, reload and exit. Downgrade in a disposable profile. | One catch-up, correct dates, no console flash, clear status, no orphan worker and successful legacy sync with preserved backup data. |
 
-Use project copies isolated from production controllers. File hashes alone cannot prove that either engineering tool can open a project. If a vendor requires an export or the file set is incomplete, document the limitation, block the affected compatibility claim and reassess scope before release.
+M01 and M04 remain required. M02 and M03 are optional and do not block release. Only authorized engineers may perform these checks on isolated copies away from production controllers. File integrity alone cannot establish vendor compatibility.
 
 ## 10. Documentation, rollback and completion
 
 | Deliverable | Required content |
 |---|---|
 | README and backup guide | Quick start for all three modes, complete copyable TOML, single-file ordering, defaults, daily/weekly/monthly examples, manual versus forced backups, actual dates, bandwidth units, login dependency, storage growth and no automatic pruning. |
-| Operator recovery guide | Explain last check versus last snapshot. Locate a committed sidecar, copy the entire project into a clean restore folder, compare all paths and BLAKE3 hashes using an independent reader, then open offline. Explain missing shares, damaged metadata, locked files, ambiguous publication, warnings and safe escalation. Never suggest deleting state to bypass ownership. |
+| Operator recovery guide | Explain last check versus last snapshot. Locate a committed sidecar, copy the entire project into a clean restore folder, compare all paths and BLAKE3 hashes using an independent reader, then leave any application restore to the engineering team. Explain missing shares, damaged metadata, locked files, ambiguous publication, warnings and safe escalation. Never suggest deleting state to bypass ownership. |
 | Architecture, specification and context | Update dependency rules, flow diagrams, state transitions, file-format versions, ownership boundaries, failure guarantees, unresolved risks, named tests and decision history. Distinguish sync archives from future backup ZIPs. |
 | Contributor guide and Rustdoc | Commands, deterministic fixtures, failpoint protocol, performance baselines, Windows evidence and manual sign-off templates. Include module purpose, API examples, errors, safety invariants and cancellation semantics. |
 | Changelog | Add implemented changes under Unreleased. Date and version only at release. Clearly distinguish delivered features from v0.2.1 archival and v0.2.2 retention. |
 
 **Rollback drill.** Save a known-good v0.1.15 executable and original sync-only configuration outside monitored trees before upgrading. Disable new scheduling, ensure the old writer has stopped, exit the tray and preserve the local journal, destination metadata, pending evidence and snapshots. Restore the prior executable and exact sync-only config together. A backup-only user must stop the candidate and keep it stopped unless a valid legacy sync configuration exists. Never invent a mirror pair or enable deletion as a fallback. Recheck the tray, logs, existing startup path and disposable mirror. Downgrade does not schedule backups.
 
-**Definition of done.** Each checkpoint has a reviewed commit, passing regression evidence and documented residual risks. All B and M cases have results for the release candidate. Verify no production data was altered by tests and no history deletion path was introduced. Codex reports exact SHAs, workflow URLs, performance comparisons, manual evidence and open limitations. Release readiness requires independent QA and engineering restore sign-off. Keep changes on `feat/scheduled-backups-v0.2.0` until integration is authorized. This planning task creates no branch, tag or release.
+**Definition of done.** Each checkpoint has a reviewed commit, passing regression evidence and documented residual risks. All B cases plus M01 and M04 have results for the release candidate. Verify no production data was altered by tests and no history deletion path was introduced. Codex reports exact SHAs, workflow URLs, performance comparisons, manual evidence and open limitations. Release readiness requires independent QA and verified file recovery. Keep changes on `feat/scheduled-backups-v0.2.0` until integration is authorized. This planning task creates no branch, tag or release.

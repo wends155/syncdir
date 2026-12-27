@@ -48,7 +48,7 @@ See the [backup guide](docs/backups.md) for the development configuration and re
 |---|---|
 | No backup menu | Confirm this is a backup-capable build, jobs are enabled and the whole file was reloaded. Keep mirror keys above the first table. |
 | Last check is newer than last snapshot | Unchanged content can skip a revision after verification. Use **Force New Snapshot** for a separate copy. |
-| Locked file, changed source or incomplete scan | Finish saving, close the engineering project if appropriate and allow a retry. Investigate empty sources and unexpected reductions before trusting the next revision. |
+| Locked file, changed source or incomplete scan | Confirm the vendor export finished and the complete source set is stable before retrying. Investigate empty sources and unexpected reductions before trusting the next revision. |
 | Offline, access denied or low space | Check the signed-in account, share availability, free space for a full copy and the destination root. Reconnect the same share. Do not repoint the drive while a job is pending. |
 | Pending or blocked recovery | Keep the journal, lock files, staging data, manifests and final folders intact. Stop competing writers. Record job and operation IDs from **View Logs** and confirm ownership and destination identity before recovery. Never manually promote a partial copy. |
 | Exit or reload takes time | Let the current Windows I/O call return. Restore network availability. Do not launch a second writer against that share. |

@@ -2,14 +2,14 @@
 
 **Status** — Proposal for review before implementation planning. The released baseline is [v0.1.15](https://github.com/wends155/syncdir/tree/v0.1.15). The examples below describe proposed behavior and configuration.
 
-An engineer should be able to recover a complete, dated project from Windows Explorer even after the working copy changes. Scheduled backups preserve project revisions independently of real-time synchronization. Once a job has a healthy snapshot, **keep its latest verified copy uncompressed, regardless of age**.
+An engineer should be able to recover a complete, dated set of files from Windows Explorer even after the working copy changes. Scheduled backups preserve project revisions independently of real-time synchronization. Once a job has a healthy snapshot, **keep its latest verified copy uncompressed, regardless of age**.
 
 ## 1. Requirements and scope
 
 | Area | Agreed behavior |
 |---|---|
 | Operating modes | Sync only, backup only or both. Existing v0.1.15 configurations continue to work unchanged. |
-| Sources | Active ABB Compact Control Builder and GE PAC Machine Edition project directories, typically 100 MB to 1 GB each |
+| Sources | Completed ABB Compact Control Builder and GE PAC Machine Edition backup or export folders by default. Working folders are an explicit per-job option. |
 | Storage | One destination per job on a local disk, NAS or Windows share. Multiple workstations use separate project folders. |
 | Format | Complete, independent folders with mandatory BLAKE3 content verification and separate metadata |
 | Schedule | Daily, weekly, monthly and manual in the signed-in Windows user session |
@@ -23,7 +23,7 @@ An engineer should be able to recover a complete, dated project from Windows Exp
 
 ### Example outcome
 
-A monthly job copies `C:\ABB\Programs\SAGMill` to a share. The example uses a placeholder NAS hostname. The default pattern is `{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}`.
+A monthly job copies `C:\ABB\Exports\SAGMill` to a share. The example uses a placeholder NAS hostname. The default pattern is `{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}`.
 
 ```text
 \\NAS\Backups\ABB\
@@ -111,7 +111,7 @@ These boundaries are provisional. Archive and retention modules belong to later 
 [[backups]]
 id = "abb-sagmill"
 name = "ABB SAG Mill"
-source_dir = 'C:\ABB\Programs\SAGMill'
+source_dir = 'C:\ABB\Exports\SAGMill'
 destination_dir = '\\NAS\Backups\ABB'
 
 [backups.schedule]
@@ -135,7 +135,7 @@ idle_threshold_minutes = 15
 id = "abb-sagmill"
 name = "ABB SAG Mill"
 enabled = true
-source_dir = 'C:\ABB\Programs\SAGMill'
+source_dir = 'C:\ABB\Exports\SAGMill'
 destination_dir = '\\NAS\Backups\ABB'
 folder_pattern = "{year}/{month_name}/{source_name}_{MM}_{DD}_{YYYY}"
 skip_unchanged = true
@@ -158,7 +158,7 @@ policy = "keep_all"
 id = "ge-crusher"
 name = "GE Crusher"
 enabled = true
-source_dir = 'C:\GE\Projects\Crusher'
+source_dir = 'C:\GE\Exports\Crusher'
 destination_dir = '\\NAS\Backups\GE'
 skip_unchanged = true
 
@@ -200,7 +200,7 @@ flowchart TD
 
 Proposed retry delays are 30 seconds, two minutes and five minutes. After exhaustion record a failed attempt and schedule a later retry. Flag unexpected drops in file count or total bytes. A forced snapshot bypasses deduplication only.
 
-**File integrity does not guarantee application consistency.** A project save or compilation may span several files. Even two matching scans cannot establish that an engineering application can reopen the project. Validate restoration with representative isolated projects, their dependencies and the installed engineering software versions. Keep tests disconnected from production controllers.
+**File integrity does not guarantee application consistency.** The engineering team creates the backup using its existing vendor procedure. Syncdir snapshots all files in the configured folder and cannot determine export completeness or freshness. Application validation is optional.
 
 ## 5. Snapshot lifecycle and safeguards
 
@@ -288,8 +288,8 @@ syncdir
 
 | Version | Scope | Release acceptance |
 |---|---|---|
-| **v0.2.0** | Independent backup mode, compatible configuration, scheduling, missed runs, full snapshots, fingerprints, manifests, locking, retry and recovery, naming, bandwidth management, basic tray controls and documentation | Verify creation, deduplication, interrupted operations, existing sync behavior and manual project restoration. No automated historical deletion. |
-| **v0.2.1** | Opt-in idle and manual ZIP archival, calendar threshold, ZIP64, archive verification, safe original removal, latest-copy protection and archive shortcuts | Demonstrate safe recovery from corruption, disconnects, interruption and insufficient storage. Restore both vendors' projects after extraction. |
+| **v0.2.0** | Independent backup mode, compatible configuration, scheduling, missed runs, full snapshots, fingerprints, manifests, locking, retry and recovery, naming, bandwidth management, basic tray controls and documentation | Verify creation, deduplication, interrupted operations, existing sync behavior and verified file recovery. No automated historical deletion. |
+| **v0.2.1** | Opt-in idle and manual ZIP archival, calendar threshold, ZIP64, archive verification, safe original removal, latest-copy protection and archive shortcuts | Demonstrate safe recovery from corruption, disconnects, interruption and insufficient storage. Verify extracted files against the manifest. |
 | **v0.2.2** | Retention, catalog recovery, integrity audits, history, storage reporting and advanced tray diagnostics | Prove that retention preserves unrelated files and the latest healthy uncompressed snapshot. |
 
 Future candidates for v0.3.0 include Windows VSS, vendor-supported exports, application-aware backups, a restore wizard, multiple destinations per job, deduplication and advanced recovery auditing.
@@ -299,14 +299,14 @@ Future candidates for v0.3.0 include Windows VSS, vendor-supported exports, appl
 | Coverage | Hosted Windows runner | Additional evidence |
 |---|---|---|
 | Configuration and scheduling | Legacy, sync-only, backup-only and combined modes, short months, clock changes, restarts and missed runs | Confirm real sign-in behavior |
-| Source and destination integrity | BLAKE3, duplicate and forced revisions, changed paths, empty directories, locked files, concurrent changes, missing or corrupt snapshots | Representative ABB and GE projects |
+| Source and destination integrity | BLAKE3, duplicate and forced revisions, changed paths, empty directories, locked files, concurrent changes, missing or corrupt snapshots | Representative export folders |
 | Recovery and concurrency | Interruptions, lock contention, stale state, retry bounds and simulated I/O failures | Real NAS and Windows SMB disconnects, permissions and reconnects |
-| Archival and retention | ZIP corruption, disk exhaustion, threshold boundaries, latest-copy protection, ownership and deletion safeguards | Restore extracted projects in both engineering applications |
+| Archival and retention | ZIP corruption, disk exhaustion, threshold boundaries, latest-copy protection, ownership and deletion safeguards | Verify extracted inventories |
 | Tray and CLI | Existing desktop tests plus backup actions, status, reload and shutdown | Visual review and interactive shell behavior |
 
 Preserve the v0.1.15 baseline of 290 passing Rust tests and 20 hosted desktop checks. Keep real registry mutation isolated. Cover tray-only startup, CLI behavior, synchronization, delta updates, existing deletion archives, startup registration and configuration reload. Each release includes regression tests and updated operator documentation.
 
-For manual acceptance, restore into an isolated folder, compare hashes with the manifest, open each project, check dependencies and perform offline validation or compilation where supported. Record the software version and outcome.
+For manual acceptance, restore files into an isolated folder and compare paths, sizes and hashes with the manifest. Optional application checks follow established engineering procedures.
 
 ## 9. Proposed delegation and review
 

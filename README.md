@@ -6,7 +6,7 @@
 
 The development branch supports **backup only**, **real-time sync only** or **both** in the same `%APPDATA%\syncdir\config.toml`. Append backup tables after the existing root settings. [Set up a project backup](docs/backups.md) for complete, dated folders with BLAKE3 verification. The published v0.1.15 executable does not include scheduled backups.
 
-Use a disposable project and dedicated destination first. Verify recovery in your engineering software before relying on these copies. Automatic compression and retention are outside this milestone.
+For ABB and GE, use a folder containing completed vendor backups or exports by default. Working-folder snapshots are optional. Test with disposable files and verify recovery to a clean folder. Automatic compression and retention are outside this milestone.
 
 ## Overview
 

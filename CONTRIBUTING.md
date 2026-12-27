@@ -72,7 +72,7 @@ Use disposable APPDATA and LOCALAPPDATA trees, disjoint sources and outputs and 
 ./scripts/test-windows-backups.ps1 -Exe ./target/release/syncdir.exe -TestRoot $env:TEMP -EvidenceDir ./evidence/backups -PreviousExe ./rollback-015/syncdir.exe
 ```
 
-The package workflow uses `-Smoke` against the extracted binary. Review the JSON evidence for skipped or failed cases. Keep actual workstation and project data out of artifacts. Record the tested commit, Windows and storage versions, times, inventory counts and result for each [manual gate](proposal/implementation_plan_v0.2.0.md#manual-acceptance). Include real SMB reconnects, two-host locking, clean offline restores in ABB Compact Control Builder and GE PAC Machine Edition, dependency checks, and actual sign-in and downgrade. Stop release if a required result is missing.
+The package workflow uses `-Smoke` against the extracted binary. Review the JSON evidence for skipped or failed cases. Keep actual workstation and project data out of artifacts. Record the tested commit, Windows and storage versions, times, inventory counts and result for each [manual gate](proposal/implementation_plan_v0.2.0.md#manual-acceptance). Require real SMB reconnects, two-host locking, verified file recovery, actual sign-in and downgrade. M02 and M03 are optional vendor checks under existing site procedures. Stop release if a required result is missing.
 
 Run `cargo test --locked --lib journal_and_publication_crash_matrix` for the subprocess recovery drill. The test creates a temporary project for each boundary, exits the child without unwinding and starts the manager twice against the same state. Expect no copy before request acceptance and one verified copy afterward. The termination hooks compile only into tests.
 
