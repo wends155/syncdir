@@ -1210,9 +1210,12 @@ fn unchanged_after_schedule_edit_retains_snapshot_date_for_same_job_and_path() {
 fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
+    let offline = fixture_job(root.path(), "unavailable");
+    fs::rename(&offline.destination_dir, root.path().join("disconnected")).unwrap();
     let jobs = [
         fixture_job(root.path(), "mill"),
         fixture_job(root.path(), "plant"),
+        offline,
     ];
     let mut db = Journal::open(&state).unwrap();
     let old = Utc::now() - CalendarDuration::days(2);
@@ -1224,8 +1227,12 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
     let (reached, release) = block_worker_at("write");
     let manager = Manager::start(jobs.to_vec(), Default::default(), state.clone()).unwrap();
     reached.recv_timeout(TEST_TIMEOUT).unwrap();
-    let barrier = std::sync::Barrier::new(2);
-    let (forced, bulk) = std::thread::scope(|scope| {
+    let barrier = std::sync::Barrier::new(3);
+    let (forced, manual, bulk) = std::thread::scope(|scope| {
+        let single = scope.spawn(|| {
+            barrier.wait();
+            manager.handle().request("mill", false)
+        });
         let force = scope.spawn(|| {
             barrier.wait();
             manager.handle().request("plant", true)
@@ -1235,13 +1242,15 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
             .iter()
             .map(|job| manager.handle().request(&job.id, false))
             .collect::<Vec<_>>();
-        (force.join().unwrap(), bulk)
+        (force.join().unwrap(), single.join().unwrap(), bulk)
     });
-    let accepted = usize::from(forced.is_ok()) + bulk.iter().filter(|r| r.is_ok()).count();
+    let accepted = usize::from(forced.is_ok())
+        + usize::from(manual.is_ok())
+        + bulk.iter().filter(|r| r.is_ok()).count();
     assert_eq!(accepted, 1);
     for error in bulk
         .iter()
-        .chain([&forced])
+        .chain([&forced, &manual])
         .filter_map(|r| r.as_ref().err())
     {
         assert!(error.contains("queue is full"), "{error}");
@@ -1257,7 +1266,7 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
         pending.iter().filter(|r| r.force).count(),
         usize::from(forced.is_ok())
     );
-    for job in jobs {
+    for job in &jobs {
         assert_eq!(
             pending
                 .iter()
@@ -1266,6 +1275,47 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
             1
         );
     }
+
+    // Restart with the offline slot still due. Every accepted healthy request
+    // must complete once, including whichever caller won the final queue slot.
+    let expected: std::collections::BTreeSet<_> = pending
+        .iter()
+        .filter(|r| r.job_id != "unavailable")
+        .map(|r| r.id.clone())
+        .collect();
+    let manager = Manager::start(jobs.to_vec(), Default::default(), state.clone()).unwrap();
+    let handle = manager.handle();
+    let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+    let start = Instant::now();
+    loop {
+        let count: usize = db
+            .query_row("SELECT COUNT(*) FROM completions", [], |row| row.get(0))
+            .unwrap();
+        if count == expected.len() && handle.status("unavailable").starts_with("Retry") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "only {count} completions"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(db);
+    drop(manager);
+    let remaining = Journal::open(&state).unwrap().pending().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].job_id, "unavailable");
+    let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+    let completed = db
+        .prepare("SELECT operation FROM completions")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .unwrap();
+    assert_eq!(completed, expected);
+    assert_eq!(publication_count(&jobs[0]), 1);
+    assert_eq!(publication_count(&jobs[1]), 1 + usize::from(forced.is_ok()));
 }
 
 #[test]
@@ -1474,4 +1524,62 @@ fn locked_latest_retries_without_recording_a_check_or_an_extra_copy() {
     drop(manager);
     assert!(Journal::open(&state).unwrap().pending().unwrap().is_empty());
     assert_eq!(publication_count(&spec), 1);
+}
+
+#[test]
+fn december_outage_publishes_once_on_resume_date_and_preserves_january_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let mut spec = fixture_job(root.path(), "mill");
+    spec.schedule.frequency = "monthly".into();
+    spec.schedule.day_of_month = Some(26);
+    spec.folder_pattern = "{source_name}_{MM}_{DD}_{YYYY}".into();
+    let state = root.path().join("state");
+    let mut journal = Journal::open(&state).unwrap();
+    let generation = journal
+        .configure(std::slice::from_ref(&spec), utc(2026, 12, 1, 12))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        generation.next.unwrap().civil.date(),
+        NaiveDate::from_ymd_opt(2026, 12, 26).unwrap()
+    );
+    drop(journal);
+    let resumed = chrono::Local
+        .with_ymd_and_hms(2026, 12, 28, 12, 0, 0)
+        .unwrap()
+        .to_utc();
+    for _ in 0..2 {
+        super::FIXED_TIME.set(Some(resumed));
+        let manager =
+            Manager::start(vec![spec.clone()], Default::default(), state.clone()).unwrap();
+        super::FIXED_TIME.set(None);
+        let handle = manager.handle();
+        wait_until(|| handle.latest("mill").is_some());
+        assert_eq!(
+            handle.latest("mill").unwrap(),
+            spec.destination_dir.join("input-mill_12_28_2026")
+        );
+        drop(manager);
+        let mut journal = Journal::open(&state).unwrap();
+        let next = journal
+            .configure(std::slice::from_ref(&spec), resumed)
+            .unwrap()
+            .remove(0);
+        assert_eq!(next.id, generation.id);
+        assert_eq!(
+            next.next.unwrap().civil.date(),
+            NaiveDate::from_ymd_opt(2027, 1, 26).unwrap()
+        );
+        assert!(journal.pending().unwrap().is_empty());
+        assert_eq!(publication_count(&spec), 1);
+        let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM slots), COUNT(*) FROM completions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1));
+    }
 }

@@ -846,7 +846,8 @@ fn commit_final(
     record.status = "committed".to_owned();
     #[cfg(test)]
     crash_at("verified");
-    record.completed = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+    record.completed =
+        Some(super::manager::wall_time().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
     write_record(
         &store.manifest_path(&record.job_id, &record.operation_id),
         &record,
@@ -1086,7 +1087,7 @@ fn run(
     {
         return Err("blocked: invalid backup identity".into());
     }
-    let started = Local::now();
+    let started = super::manager::wall_time().with_timezone(&Local);
     let base = paths::expand(spec, &started)?;
     let source_pins =
         paths::ancestors(spec.source).map_err(|error| context("open backup source", error))?;

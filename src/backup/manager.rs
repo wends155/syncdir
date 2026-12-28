@@ -22,6 +22,20 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+// Each test manager propagates its clock only to its own two threads.
+#[cfg(test)]
+thread_local! {
+    static FIXED_TIME: std::cell::Cell<Option<DateTime<Utc>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn wall_time() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(now) = FIXED_TIME.get() {
+        return now;
+    }
+    Utc::now()
+}
+
 const REQUEST_CAPACITY: usize = 64;
 const CONTROL_INTERVAL: Duration = Duration::from_millis(250);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(25);
@@ -110,7 +124,7 @@ struct Controller {
 
 pub(super) fn deactivate_existing(state_dir: &Path) -> Result<(), String> {
     if journal::regular_file(&state_dir.join("backup_state.db"))? {
-        Journal::open(state_dir)?.configure(&[], Utc::now())?;
+        Journal::open(state_dir)?.configure(&[], wall_time())?;
     }
     Ok(())
 }
@@ -126,7 +140,7 @@ impl Manager {
             return Err("Only one concurrent backup worker is supported".into());
         }
         let mut journal = Journal::open(&state_dir)?;
-        let generations = journal.configure(&jobs, Utc::now())?;
+        let generations = journal.configure(&jobs, wall_time())?;
         let mut status = HashMap::new();
         let mut active_jobs = HashMap::new();
         for (job, generation) in jobs.into_iter().zip(generations) {
@@ -178,9 +192,13 @@ impl Manager {
             running: None,
             io_cancel_requested: false,
         };
+        #[cfg(test)]
+        let clock = FIXED_TIME.get();
         let worker_handle = thread::Builder::new()
             .name("backup-controller".into())
             .spawn(move || {
+                #[cfg(test)]
+                FIXED_TIME.set(clock);
                 if let Err(error) = controller.run(&inbox) {
                     tracing::error!(%error, "Backup controller stopped");
                     if let Ok(mut status) = controller.handle.status.write() {
@@ -322,9 +340,13 @@ impl Worker {
         let worker_cancelled = cancelled.clone();
         #[cfg(test)]
         let pause = tests::take_pause();
+        #[cfg(test)]
+        let clock = FIXED_TIME.get();
         let thread = thread::Builder::new()
             .name("backup-worker".into())
             .spawn(move || {
+                #[cfg(test)]
+                FIXED_TIME.set(clock);
                 #[cfg(test)]
                 tests::install_pause(pause);
                 let mut limiter = Limiter::new(limit, Instant::now());
@@ -495,7 +517,7 @@ impl Controller {
         snapshot::crash_at("before-request");
         let operation = self
             .journal
-            .request(&entry.generation.id, force, Utc::now())?;
+            .request(&entry.generation.id, force, wall_time())?;
         #[cfg(test)]
         snapshot::crash_at("request");
         tracing::info!(job_id = %id, operation_id = %operation, force, "Backup request journaled");
@@ -503,7 +525,7 @@ impl Controller {
     }
 
     fn reconcile(&mut self) -> Result<(), String> {
-        let now = Utc::now();
+        let now = wall_time();
         let monotonic_now = Instant::now();
         let mut pending = self.journal.pending()?;
         let mut changed = false;
@@ -662,7 +684,7 @@ impl Controller {
     }
 
     fn finish(&mut self, Finished { work, result }: Finished) -> Result<(), String> {
-        let now = Utc::now();
+        let now = wall_time();
         let job_id = &work.request.job_id;
         let operation_id = &work.request.id;
         self.running = None;
