@@ -8,6 +8,8 @@ Choose **backup only**, **real-time sync only** or **both** in the same `%APPDAT
 
 For ABB and GE, use a folder containing completed vendor backups or exports by default. Working-folder snapshots are optional. Test with disposable files and verify recovery to a clean folder. Backups skip unchanged content by default. Budget space for each full revision. There is no automatic ZIP compression or backup deletion.
 
+For builds from the hardening branch, see [tray availability and run metrics](docs/backups.md#checking-a-run-in-a-hardening-build). The v0.2.0 release ZIP predates these changes.
+
 ## Overview
 
 `syncdir` is a lightweight, low-footprint Windows background utility that mirrors a local source folder to one or more target destination directories (such as local folders or mapped network shares) in real-time. It operates within the user login session to inherit appropriate permissions for accessing network drives.

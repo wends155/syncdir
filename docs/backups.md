@@ -75,10 +75,26 @@ retry_interval_seconds = 10
 - Windows must have a signed-in user running syncdir. After an outage the scheduler coalesces missed runs into one catch-up. A December 26 run started December 28 uses the December 28 date. The next regular date stays January 26.
 - **Back Up Now** and **Back Up All Now** honor `skip_unchanged` (default true). An unchanged check verifies the previous copy before skipping. The last check can be newer than the last actual snapshot. **Force New Snapshot** requests a distinct verified copy even for identical content.
 - The default pattern gives `2026\December\SAGMill_12_26_2026`. Additional revisions have numeric suffixes. Templates accept `{year}`, `{YYYY}`, `{YY}`, `{MM}`, `{month_name}`, `{month_short}`, `{DD}`, `{weekday}`, `{HH}`, `{mm}`, `{ss}`, `{source_name}`, `{job_name}` and `{computer_name}`. Use safe relative names. Keep `.syncdir` and `Archive` reserved.
-- The global bandwidth cap is in decimal megabits per second. Zero means unlimited. Verification and copying transfer data multiple times and share the cap. The real-time mirror runs independently.
+- The global bandwidth cap is in decimal megabits per second. Zero means unlimited. Verification and copying transfer data multiple times and share the cap. The real-time mirror runs independently. The limiter allows a 250 ms burst. At 8 Mbps that is 250,000 bytes above the elapsed budget. Reads and writes are charged after each chunk, so very short measurements can include an in-flight chunk.
 - The local journal at `%LOCALAPPDATA%\syncdir\backup_state.db` tracks requests, scheduling and ownership. Keep its directory on a fixed local disk. Before publication, syncdir also saves the intended folder and manifest digest under `%LOCALAPPDATA%\syncdir\backup-intents`. The destination's `.syncdir` directory holds manifests, pending work and coordination files. Keep these records together with the backups. Missing or conflicting publication records can block recovery. Interrupted staging folders may remain and consume space. Never clear them to bypass an ownership or recovery warning.
 - If Windows cannot resolve the other configured roots, a backup may pause until syncdir can rule out overlapping paths. Check connectivity to all configured shares.
 - ZIP archival and retention policies are future features. Omit those tables. There is no automatic pruning of completed snapshots.
+
+## Checking a run in a hardening build
+
+The following behavior applies to the hardening branch after v0.2.0. Use the [release guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md) for the published executable.
+
+- Keep the exact table names `[backup_settings]` and `[[backups]]`. The application rejects unknown backup-prefixed tables even when a valid mirror is present. Check the tray after a reload. Each rejected bulk request appears against its job.
+- The tray checks folder availability in the background. **Open Latest Backup** requires the recorded snapshot folder and matching local evidence. **Open Backup Location** checks the destination. A disabled shortcut may indicate an outstanding probe, missing folder, disconnected share, access denial, changed identity or missing receipt. An enabled shortcut confirms folder identity only. Verify the files separately.
+- After a schedule change, an unchanged check can refer to a previous generation's copy. The next slot follows Windows local time. The journal stores civil time, UTC and offset. A pending slot retains its original due time if the machine changes time zone. The scheduler resolves future unclaimed slots using the current local rules.
+- Look for `Backup attempt metrics` in **View Logs**. Match `operation_id` across retries. Each completed worker attempt has its own `attempt_id`. The event precedes journal completion. Confirm `Backup journal recorded completion` for the same operation before treating it as successful. An interrupted process may have no final metrics.
+
+| Metric | Interpretation |
+| --- | --- |
+| `read_bytes`, `written_bytes` | Payload bytes read and complete chunks written, including verification passes. Excludes metadata, protocol overhead and mirror traffic. |
+| `scan_us` | Total elapsed microseconds in inventory scans, including waits and throttling. Excludes staging copy time. |
+| `queue_depth` | Other pending active-generation requests at dispatch, including deferred requests. |
+| `retry_count`, `outcome` | Previous failures and the current worker result. Recovery or blocked outcomes require investigation. |
 
 ## Restore and limitations
 
@@ -86,7 +102,7 @@ retry_interval_seconds = 10
 2. Copy the complete folder to a new, clean location outside all sync and backup roots. Leave the original backup intact. Compare every relative path, file size, empty directory and file BLAKE3 digest with the manifest. A BLAKE3 utility such as `b3sum` can check individual files. Investigate extra or missing entries.
 3. Filesystem recovery ends after the inventory matches. Any application restore is optional and belongs to authorized engineers following the existing vendor procedure in an isolated environment. Never overwrite a live project or connect to a production controller for this check.
 
-Two source scans and independent destination reads detect many concurrent edits. They cannot guarantee a consistent application database. A project may require a vendor export or dependencies outside the folder. Avoid saving or building during the copy. Do not rely on preservation of ACLs, alternate streams, link relationships or other NTFS-specific attributes. Unsupported or locked files can prevent publication. Protect writable shares with independent NAS snapshots or offline copies.
+Two source scans and independent destination reads detect many concurrent edits. A server that silently omits the same files from both scans can evade detection. Compare a test restore with an independent source inventory or storage snapshot. They cannot guarantee a consistent application database. A project may require a vendor export or dependencies outside the folder. Avoid saving or building during the copy. Do not rely on preservation of ACLs, alternate streams, link relationships or other NTFS-specific attributes. Unsupported or locked files can prevent publication. Protect writable shares with independent NAS snapshots or offline copies.
 
 For interrupted operations and downgrade guidance, see [Troubleshooting](../TROUBLESHOOTING.md#scheduled-backups).
 

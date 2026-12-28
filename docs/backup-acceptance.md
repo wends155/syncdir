@@ -26,6 +26,10 @@ Repeat on each storage type. Use the signed-in test accounts, normal permissions
 3. Reject an invalid reload, restore the valid config, reload and exit while work is active. Verify one replacement writer only after shutdown, no orphan process, and recovery on restart.
 4. Follow the [downgrade procedure](../TROUBLESHOOTING.md#scheduled-backups) and verify a disposable mirror update. Check the backup inventory and state against the pre-downgrade evidence. Restore the disposable account's original startup setting.
 
+## B24 · Deployment performance
+
+Use identical authorized fixtures and a fixed bandwidth setting for each comparison. Time 1,000 files totaling 100 MB and one 1 GB file. Repeat each run on the same workstation and share. Use a forced revision for repeated payloads. Measure concurrent mirror delay, available capacity and verification time. Record the range, the site's allowed backup window and whether each run fits. Keep local hosted probes separate from these measurements.
+
 ## Record one row per scenario
 
 | Case and target | Revision and hashes | Operator and date | Expected and observed | Evidence link | Result and retest |
@@ -33,5 +37,7 @@ Repeat on each storage type. Use the signed-in test accounts, normal permissions
 | M01 Windows share | | | | | Pending |
 | M01 NAS | | | | | Pending |
 | M04 workstation | | | | | Pending |
+| B24 Windows share | | | | | Pending |
+| B24 NAS | | | | | Pending |
 
 Only record a pass with direct evidence. Record failed, blocked and inconclusive cases separately. Remove sensitive paths and account information before sharing evidence. M02 and M03 are optional checks under the engineering team's established ABB and GE procedures. File-level acceptance requires no vendor software or controller interaction.

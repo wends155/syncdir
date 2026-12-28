@@ -29,6 +29,31 @@ use uuid::Uuid;
 
 const VERSION: u16 = 1;
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct Metrics {
+    pub(super) read_bytes: u64,
+    pub(super) written_bytes: u64,
+    pub(super) scan_us: u64,
+}
+
+// Each backup worker runs one synchronous attempt at a time. Keep counters
+// thread-local so concurrent workers and test fixtures never share totals.
+thread_local! {
+    static METRICS: std::cell::Cell<Metrics> = std::cell::Cell::default();
+}
+
+fn update_metrics(update: impl FnOnce(&mut Metrics)) {
+    let mut metrics = METRICS.get();
+    update(&mut metrics);
+    METRICS.set(metrics);
+}
+
+pub(super) fn measure<T>(run: impl FnOnce() -> T) -> (T, Metrics) {
+    METRICS.take();
+    let result = run();
+    (result, METRICS.take())
+}
+
 struct Spec<'a> {
     job_id: &'a str,
     job_name: &'a str,

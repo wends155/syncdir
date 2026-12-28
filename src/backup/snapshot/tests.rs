@@ -543,3 +543,40 @@ fn interrupted_receipt_retry_can_reconcile_the_prior_staged_intent() {
         1
     );
 }
+
+#[test]
+fn attempt_metrics_separate_payload_reads_and_writes_and_reset_on_failure() {
+    let (_root, source, destination) = fixture();
+    let spec = spec(&source, &destination);
+    fs::write(source.join("sensitive-name"), b"abc").unwrap();
+    let (result, created) = measure(|| run(&spec, "owner", "first", false));
+    assert!(result.unwrap().1);
+    assert_eq!((created.read_bytes, created.written_bytes), (15, 3));
+    let (result, unchanged) = measure(|| run(&spec, "owner", "second", false));
+    assert!(!result.unwrap().1);
+    assert_eq!((unchanged.read_bytes, unchanged.written_bytes), (12, 0));
+    let (result, cancelled) = measure(|| {
+        execute_snapshot(
+            &spec,
+            "owner",
+            "third",
+            false,
+            &AtomicBool::new(true),
+            &mut |_| Ok(()),
+        )
+    });
+    assert!(result.is_err());
+    assert_eq!((cancelled.read_bytes, cancelled.written_bytes), (0, 0));
+    let (result, failed) = measure(|| {
+        execute_snapshot(
+            &spec,
+            "owner",
+            "fourth",
+            false,
+            &AtomicBool::new(false),
+            &mut |_| Err("interrupted".into()),
+        )
+    });
+    assert!(result.is_err());
+    assert_eq!((failed.read_bytes, failed.written_bytes), (3, 0));
+}

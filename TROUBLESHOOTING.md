@@ -46,6 +46,8 @@ See the [backup guide](docs/backups.md) for the v0.2.0 configuration and restore
 
 | Symptom | Check and recover |
 |---|---|
+| Disabled backup shortcut on a hardening build | Allow time for the probe. Check the share, account, local receipts and folder identity. A remap or replacement can disable the action. Preserve evidence and review the [run metrics](docs/backups.md#checking-a-run-in-a-hardening-build). |
+| Combined job rejected on reload | Check the exact table names. Correct misspellings such as `[[backup]]` and reload. The previous settings stay active after a rejected reload. |
 | No backup menu | Confirm this is a backup-capable build, jobs are enabled and the whole file was reloaded. Keep mirror keys above the first table. |
 | Last check is newer than last snapshot | Unchanged content can skip a revision after verification. Use **Force New Snapshot** for a separate copy. |
 | Locked file, changed source or incomplete scan | Confirm the vendor export finished and the complete source set is stable before retrying. Investigate empty sources and unexpected reductions before trusting the next revision. |

@@ -1405,3 +1405,20 @@ fn recovery_status_wins_over_older_retry_for_the_same_job() {
             .starts_with("Recovery required")
     );
 }
+
+#[test]
+fn repeating_bursts_never_exceed_elapsed_budget_plus_one_allowance() {
+    let start = Instant::now();
+    let mut now = start;
+    let mut limiter = Limiter::new(8, start);
+    let mut bytes = 0u64;
+    for n in [250_000, 1, 65_536, 500_000, 65_536, 123_456, 1_000_000] {
+        now += limiter.charge(n, now);
+        bytes += n as u64;
+        assert!(u128::from(bytes) <= now.duration_since(start).as_micros() + 250_000);
+    }
+    assert_eq!(
+        now.duration_since(start).as_micros() + 250_000,
+        u128::from(bytes)
+    );
+}

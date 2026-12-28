@@ -74,6 +74,7 @@ fn transfer(
         if read == 0 {
             break;
         }
+        super::update_metrics(|m| m.read_bytes = m.read_bytes.saturating_add(read as u64));
         account(throttle, read)?;
         check_cancel(cancel)?;
         let chunk = &buffer[..read];
@@ -81,6 +82,9 @@ fn transfer(
             #[cfg(test)]
             super::test_hooks::check(super::test_hooks::Event::StageWrite)?;
             output.write_all(chunk)?;
+            super::update_metrics(|m| {
+                m.written_bytes = m.written_bytes.saturating_add(read as u64)
+            });
             #[cfg(test)]
             super::crash_at("write");
             account(throttle, read)?;
@@ -205,10 +209,15 @@ impl Manifest {
         cancel: &AtomicBool,
         throttle: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> io::Result<Self> {
+        let start = std::time::Instant::now();
         let mut entries = Vec::new();
-        check_cancel(cancel)?;
-        walk(root, "", &mut entries, cancel, throttle)?;
-        summarize(entries)
+        let result = check_cancel(cancel)
+            .and_then(|()| walk(root, "", &mut entries, cancel, throttle))
+            .and_then(|()| summarize(entries));
+        super::update_metrics(|m| {
+            m.scan_us = m.scan_us.saturating_add(start.elapsed().as_micros() as u64)
+        });
+        result
     }
 
     pub(super) fn validate(&self) -> io::Result<()> {

@@ -437,6 +437,8 @@ verify_writes = true # Verify rewritten blocks by hashing read-back bytes
 
 ## Scheduled backup subsystem
 
+On the hardening branch the daemon owns each worker immediately after spawn. Tray folder probes and Explorer requests use bounded channels separate from backup submission. The local receipt supplies the expected folder identity. The tray repeats checks before dispatching Explorer. Probes never create destination metadata or take a writer lock. Attempt counters are local to the worker thread and reset for each request attempt.
+
 The application loader combines an optional complete legacy mirror with independent jobs. The library coordinator owns the optional mirror and passes a backup session to the tray. The tray submits actions off the UI thread, polls in-memory status and waits for the backup worker to stop before returning a restart request. The backup manager serializes local journal updates separately from file transfers. The mirror worker signals activity so backup chunks can yield. The snapshot path never invokes mirror deletion, signature-cache migration or in-place delta writes.
 
 ```mermaid

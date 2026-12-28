@@ -55,6 +55,7 @@ struct Status {
 }
 
 struct Work {
+    queue_depth: usize,
     request: Pending,
     job: Job,
     generation: String,
@@ -328,14 +329,26 @@ impl Worker {
                 tests::install_pause(pause);
                 let mut limiter = Limiter::new(limit, Instant::now());
                 while let Ok(work) = work.recv() {
-                    let result = run_snapshot(
+                    let (result,metrics) = snapshot::measure(||run_snapshot(
                         &work,
                         &state,
                         &owner,
                         &worker_cancelled,
                         &mut limiter,
                         &finished,
-                    );
+                    ));
+                    let outcome=match &result {
+                        Ok((_,true,_))=>"created",
+                        Ok((_,false,_))=>"unchanged",
+                        Err(error) if error.starts_with("uncertain:")=>"recovery",
+                        Err(error) if error.starts_with("blocked:")=>"blocked",
+                        Err(_) if worker_cancelled.load(Ordering::Acquire)=>"stopping",
+                        Err(_)=>"failed",
+                    };
+                    tracing::info!(job_id=%work.request.job_id, operation_id=%work.request.id,
+                        attempt_id=%work.attempt, outcome, read_bytes=metrics.read_bytes,
+                        written_bytes=metrics.written_bytes,scan_us=metrics.scan_us,
+                        queue_depth=work.queue_depth,retry_count=work.request.failures,"Backup attempt metrics");
                     if finished
                         .send(WorkerEvent::Finished(Box::new(Finished { work, result })))
                         .is_err()
@@ -593,7 +606,7 @@ impl Controller {
             })
             .map(|(index, _)| index);
         if let Some(index) = candidate {
-            self.dispatch(pending.swap_remove(index), now)?;
+            self.dispatch(pending.swap_remove(index), now, pending.len())?;
         }
         Ok(())
     }
@@ -619,7 +632,12 @@ impl Controller {
             })
     }
 
-    fn dispatch(&mut self, request: Pending, now: DateTime<Utc>) -> Result<(), String> {
+    fn dispatch(
+        &mut self,
+        request: Pending,
+        now: DateTime<Utc>,
+        queue_depth: usize,
+    ) -> Result<(), String> {
         let entry = self
             .jobs
             .get(&request.job_id)
@@ -627,6 +645,7 @@ impl Controller {
         let attempt = self.journal.begin_attempt(&request.id, now)?;
         let job_id = request.job_id.clone();
         self.worker.send(Work {
+            queue_depth,
             request,
             job: entry.job.clone(),
             generation: entry.generation.id.clone(),

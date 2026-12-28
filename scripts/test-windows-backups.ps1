@@ -181,6 +181,17 @@ function Wait-Results([int] $Snapshots, [int] $Unchanged) {
             if ($count -gt $expected[$eventName]) { throw "Too many events for '$eventName'." }
             if ($count -lt $expected[$eventName]) { return $false }
         }
+        $metrics = @($log -split "
+" | Where-Object { $_ -match 'Backup attempt metrics' })
+        if ($metrics.Count -lt ($Snapshots + $Unchanged)) { return $false }
+        foreach ($line in $metrics) {
+            foreach ($key in 'scan_us','read_bytes','written_bytes','queue_depth','retry_count','outcome') {
+                if (!$line.Contains($key)) { throw "Missing metric $key" }
+            }
+            if ($line.Contains($project) -or $line.Contains($destination) -or $line.Contains('large.bin')) {
+                throw 'Backup metrics disclosed fixture names.'
+            }
+        }
         $true
     } 90
 }

@@ -23,3 +23,28 @@ fn documented_jobs_load_in_both_modes() {
             .unwrap();
     }
 }
+
+#[test]
+fn published_examples_load_without_contacting_example_shares() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("config.toml");
+    for doc in [
+        "README.md",
+        "architecture.md",
+        "proposal/implementation_plan_v0.2.0.md",
+        "proposal/proposal_v0.2.0.md",
+    ] {
+        let source = std::fs::read_to_string(doc).unwrap().replace("\r\n", "\n");
+        // The second proposal block deliberately contains future settings.
+        let text = source
+            .split_once("```toml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        std::fs::write(&file, text).unwrap();
+        syncdir::ApplicationConfig::load(&file).unwrap_or_else(|error| panic!("{doc}: {error}"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+}

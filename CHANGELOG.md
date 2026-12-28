@@ -5,6 +5,19 @@ All notable changes to the `syncdir` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Join workers on partial startup failure and check combined mirror targets after drive remapping.
+- Recheck staging and parent identities before rename and verify the latest payload again before reporting an unchanged backup.
+- Preserve legacy Windows path separators, reject misspelled backup tables and report invalid fields without echoing supplied settings.
+- Preserve the last snapshot date across schedule edits and matching storage aliases. Prioritize unresolved publication warnings.
+
+### Added
+
+- Background folder availability checks, per-job rejection feedback and [backup attempt metrics](docs/backups.md#checking-a-run-in-a-hardening-build).
+
 ## [v0.2.0] - 2026-12-28
 
 ### Added

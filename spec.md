@@ -644,9 +644,13 @@ See [Windows CI](https://github.com/wends155/syncdir/actions/workflows/windows.y
 - `scripts/build-release.ps1`: Release compilation and artifact packaging with static MSVC CRT linking.
 - `scripts/test-windows-startup.ps1`: Startup, CLI and package regression checks on Windows.
 
+## Post-release hardening contract
+
+A failed startup must unwind all started workers. A combined mirror must check resolved targets against protected backup roots before catch-up and manual scans. Before publication, check the staging and destination identities again. A verified unchanged result requires another check of the latest contents after the source rescan. Folder probes are read-only and never authorize publication. See the [hardening plan](proposal/hardening_plan_v0.2.0.md) for verification boundaries.
+
 ## Scheduled backup contract
 
-The [backup guide](docs/backups.md) defines the accepted job tables and the [implementation plan](proposal/implementation_plan_v0.2.0.md) records the acceptance matrix. The v0.1.15 mirror configuration remains the compatibility control.
+The [backup guide](docs/backups.md) defines the accepted job tables and the [task register](proposal/tasks_v0.2.0.md#candidate-checklist) records the acceptance matrix. The v0.1.15 mirror configuration remains the compatibility control.
 
 - B01–B06 cover legacy, combined and backup-only modes, typed schedules, path safety and reload rejection. Check `tests/backup_config.rs` and `tests/backup_examples.rs`.
 - B07–B14 cover deterministic content inventory, forced copies, exclusive publication and interruption recovery. A successful revision includes the verified files and a separate committed manifest. Unknown access is not proof of deletion.
