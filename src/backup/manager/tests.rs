@@ -1422,3 +1422,56 @@ fn repeating_bursts_never_exceed_elapsed_budget_plus_one_allowance() {
         u128::from(bytes)
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn locked_latest_retries_without_recording_a_check_or_an_extra_copy() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let spec = fixture_job(root.path(), "mill");
+    let start = || Manager::start(vec![spec.clone()], Default::default(), state.clone()).unwrap();
+    let counts = || {
+        let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+        db.query_row(
+            "SELECT COUNT(*), SUM(created) FROM completions",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let manager = start();
+    let handle = manager.handle();
+    handle.request("mill", false).unwrap();
+    wait_until(|| handle.latest("mill").is_some());
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(handle.latest("mill").unwrap().join("project"))
+        .unwrap();
+    handle.request("mill", false).unwrap();
+    wait_until(|| handle.status("mill").starts_with("Retry"));
+    drop(manager);
+    assert_eq!(counts(), (1, 1));
+    assert_eq!(publication_count(&spec), 1);
+    let pending = Journal::open(&state).unwrap().pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].failures, 1);
+    drop(lock);
+    // Advance only this retry without sleeping through the backoff.
+    let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE requests SET retry_at=0 WHERE id=?1",
+            [&pending[0].id]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let manager = start();
+    wait_until(|| counts() == (2, 1));
+    drop(manager);
+    assert!(Journal::open(&state).unwrap().pending().unwrap().is_empty());
+    assert_eq!(publication_count(&spec), 1);
+}
