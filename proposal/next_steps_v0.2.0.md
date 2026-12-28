@@ -2,6 +2,10 @@
 
 **Released 2026-12-28** · [v0.2.0](https://github.com/wends155/syncdir/releases/tag/v0.2.0) · [Release evidence](tasks_v0.2.0.md#release-evidence)
 
+## Engineering follow-up
+
+See the [P5 integration follow-up](tasks_v0.2.0.md#integration-follow-up) and [current acceptance checklist](tasks_v0.2.0.md#candidate-checklist) for open verification work. Some cases depend on the site checks below. Record evidence against the same case ID to avoid double-counting.
+
 ## Remaining deployment checks
 
 Use the [site acceptance record](../docs/backup-acceptance.md) with the released ZIP, disposable accounts and synthetic files. Record each storage target separately.
