@@ -10,7 +10,6 @@ use crate::error::SyncError;
 use crate::startup::RegistryBackend;
 use crate::sync::{
     LocalSyncEngine, SyncCommand, SyncEngine, SyncStatusObserver, SyncWorkerContext,
-    start_sync_worker,
 };
 use crate::tray::TrayActionHandler;
 use std::path::{Path, PathBuf};
@@ -428,18 +427,36 @@ impl SyncDaemon {
         observer: Option<Arc<dyn SyncStatusObserver>>,
         resolver: Arc<dyn crate::net::NetworkResolver>,
     ) -> Result<Self, SyncError> {
+        Self::start_guarded(factory, config, app_dir, observer, resolver, &[])
+    }
+
+    pub(crate) fn start_guarded<F: SyncEngineFactory>(
+        factory: F,
+        config: Config,
+        app_dir: &Path,
+        observer: Option<Arc<dyn SyncStatusObserver>>,
+        resolver: Arc<dyn crate::net::NetworkResolver>,
+        protected: &[PathBuf],
+    ) -> Result<Self, SyncError> {
         config.validate()?;
         Self::validate_target_loops(&config, resolver.as_ref())?;
 
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let mut worker_handles = Vec::new();
-
+        let (command_tx, command_rx) = channel();
+        // Own each thread as soon as it starts so a later startup error cancels and joins it.
+        let mut daemon = Self {
+            config,
+            watcher_handle: None,
+            broadcaster_handle: None,
+            worker_handles: Vec::new(),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            cancellation: Arc::new(AtomicBool::new(false)),
+            command_tx,
+        };
         let source_connectivity = crate::sync::SourceConnectivityTracker::new(false);
 
-        // 1. Initialize target databases and workers
+        // Declare these after the daemon so workers are disconnected before joining on failure.
         let mut worker_txs = Vec::new();
-        for (idx, target_config) in config.target_configs().into_iter().enumerate() {
+        for (idx, target_config) in daemon.config.target_configs().into_iter().enumerate() {
             let engine = factory.create_engine(idx, &target_config, app_dir)?;
 
             // Wire per-worker channel
@@ -460,36 +477,29 @@ impl SyncDaemon {
                 source_connectivity.clone(),
             )
             .with_resolver(resolver.clone())
-            .with_cancellation(cancellation.clone());
-            let worker_handle = start_sync_worker(worker_ctx)?;
-            worker_handles.push(worker_handle);
+            .with_cancellation(daemon.cancellation.clone());
+            daemon
+                .worker_handles
+                .push(crate::sync::worker::start_guarded_worker(
+                    worker_ctx,
+                    protected.to_vec(),
+                )?);
         }
 
-        // 2. Central coordination channels and threads
-        let (tx, rx) = channel();
-
-        // Spawn central watcher coordinator thread
-        let watcher_handle = Self::spawn_watcher_coordinator(
-            config.clone(),
-            tx.clone(),
+        daemon.watcher_handle = Some(Self::spawn_watcher_coordinator(
+            daemon.config.clone(),
+            daemon.command_tx.clone(),
             source_connectivity,
-            shutdown_flag.clone(),
+            daemon.shutdown_flag.clone(),
             observer,
-        )?;
+        )?);
+        daemon.broadcaster_handle = Some(Self::spawn_command_broadcaster(
+            command_rx,
+            worker_txs,
+            daemon.shutdown_flag.clone(),
+        )?);
 
-        // Spawn central broadcaster thread
-        let broadcaster_handle =
-            Self::spawn_command_broadcaster(rx, worker_txs, shutdown_flag.clone())?;
-
-        Ok(Self {
-            config,
-            watcher_handle: Some(watcher_handle),
-            broadcaster_handle: Some(broadcaster_handle),
-            worker_handles,
-            shutdown_flag,
-            cancellation,
-            command_tx: tx,
-        })
+        Ok(daemon)
     }
 
     /// Create a handle for dispatching commands to this daemon.
@@ -563,6 +573,138 @@ mod tests {
         let daemon = SyncDaemon::start(config, dir.path(), None).unwrap();
         assert_eq!(daemon.worker_handles.len(), 1);
         daemon.shutdown();
+    }
+
+    #[test]
+    fn failed_second_target_start_joins_first_worker_before_returning() {
+        use crate::config::TargetSyncConfig;
+        use crate::sync::ConnectivityState;
+        use std::fs::{self, File};
+        use std::sync::{Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        struct FirstWorker {
+            reached: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            _lock: File,
+        }
+
+        impl SyncStatusObserver for FirstWorker {
+            fn on_target_status_change(&self, index: usize, state: ConnectivityState) {
+                assert_eq!(index, 0);
+                assert_eq!(state, ConnectivityState::Online);
+                self.reached.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+        }
+
+        struct WaitForFirstWorker {
+            reached: Mutex<mpsc::Receiver<()>>,
+            second_finished: mpsc::Sender<()>,
+        }
+
+        impl SyncEngineFactory for WaitForFirstWorker {
+            type Engine = <SqliteEngineFactory as SyncEngineFactory>::Engine;
+
+            fn create_engine(
+                &self,
+                index: usize,
+                target: &TargetSyncConfig,
+                app_dir: &Path,
+            ) -> Result<Self::Engine, SyncError> {
+                if index == 0 {
+                    return SqliteEngineFactory.create_engine(index, target, app_dir);
+                }
+                self.reached.lock().unwrap().recv_timeout(WAIT).unwrap();
+                let result = SqliteEngineFactory.create_engine(index, target, app_dir);
+                self.second_finished.send(()).unwrap();
+                result
+            }
+        }
+
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        for path in [&source, &first, &second] {
+            fs::create_dir(path).unwrap();
+        }
+        let payload = b"replacement mirror payload";
+        fs::write(source.join("test.txt"), payload).unwrap();
+        let config = Config::builder(source)
+            .dest_dirs(vec![first.clone(), second.clone()])
+            .build();
+        let second_target = config.target_configs().remove(1);
+        let hash = blake3::hash(second_target.dest_dir().to_string_lossy().as_bytes());
+        let bad_cache = root.path().join(format!("sigcache_{}.db", hash.to_hex()));
+        fs::create_dir(&bad_cache).unwrap();
+
+        // The held lock witnesses the first worker's lifetime even while its status
+        // callback is blocked and the second target's real SQLite open fails.
+        let lock_path = root.path().join("first-worker.lock");
+        let lock = File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        let probe = File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(probe.try_lock().is_err());
+        let (reached_tx, reached_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let (second_tx, second_rx) = channel();
+        let (returned_tx, returned_rx) = channel();
+        let start_config = config.clone();
+        let app_dir = root.path().to_path_buf();
+        let startup = std::thread::spawn(move || {
+            let result = SyncDaemon::start_with_factory(
+                WaitForFirstWorker {
+                    reached: Mutex::new(reached_rx),
+                    second_finished: second_tx,
+                },
+                start_config,
+                &app_dir,
+                Some(Arc::new(FirstWorker {
+                    reached: reached_tx,
+                    resume: Mutex::new(resume_rx),
+                    _lock: lock,
+                })),
+            );
+            returned_tx
+                .send((result, probe.try_lock().is_ok()))
+                .unwrap();
+        });
+        second_rx.recv_timeout(WAIT).unwrap();
+        let early = returned_rx.recv_timeout(Duration::from_secs(1));
+        resume_tx.send(()).unwrap();
+        let (result, worker_unlocked) =
+            early.unwrap_or_else(|_| returned_rx.recv_timeout(WAIT).unwrap());
+        startup.join().unwrap();
+        assert!(matches!(result, Err(SyncError::Db(_, _))));
+        assert!(
+            worker_unlocked,
+            "startup returned with the first worker still holding its lock"
+        );
+        assert!(!first.join("test.txt").exists());
+        assert!(!second.join("test.txt").exists());
+
+        fs::remove_dir(bad_cache).unwrap();
+        let replacement = SyncDaemon::start(config, root.path(), None).unwrap();
+        assert_eq!(replacement.worker_handles.len(), 2);
+        let deadline = Instant::now() + WAIT;
+        while ![&first, &second]
+            .into_iter()
+            .all(|target| fs::read(target.join("test.txt")).is_ok_and(|content| content == payload))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "replacement did not mirror the fixture"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        replacement.shutdown();
     }
 
     #[test]

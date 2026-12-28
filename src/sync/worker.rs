@@ -540,6 +540,13 @@ impl VerificationSchedule {
 pub fn start_sync_worker<E: SyncEngine + 'static>(
     context: SyncWorkerContext<E>,
 ) -> Result<std::thread::JoinHandle<()>, SyncError> {
+    start_guarded_worker(context, Vec::new())
+}
+
+pub(crate) fn start_guarded_worker<E: SyncEngine + 'static>(
+    context: SyncWorkerContext<E>,
+    protected: Vec<PathBuf>,
+) -> Result<std::thread::JoinHandle<()>, SyncError> {
     let SyncWorkerContext {
         target_index,
         config,
@@ -562,6 +569,18 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                 config.retry_interval_seconds(),
                 resolver,
             );
+            // An alternate UNC path can change after startup. Keep this check on
+            // the worker, ahead of reconnect scans and explicit full scans alike.
+            let isolated = |monitor: &mut ReachabilityMonitor| {
+                if protected.iter().any(|root| {
+                    crate::backup::overlaps(monitor.active_dest(), root, monitor.resolver.as_ref())
+                }) {
+                    tracing::error!(target_index, "Mirror target overlaps a protected backup root");
+                    monitor.mark_offline(observer.as_ref());
+                    return false;
+                }
+                true
+            };
             let mut state = SyncWorkerState::new(config.block_size_bytes());
             let debounce_dur = std::time::Duration::from_secs(config.debounce_seconds());
             let retry_dur = std::time::Duration::from_secs(config.retry_interval_seconds());
@@ -583,7 +602,7 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                 let was_offline = !reachability.is_dest_online();
                 if reachability.should_check_reachability(now) {
                     reachability.check_reachability(now, observer.as_ref());
-                    if was_offline && reachability.is_dest_online() {
+                    if reachability.is_dest_online() && isolated(&mut reachability) && was_offline {
                         tracing::info!(
                             target_index = target_index + 1,
                             target_path = %config.dest_dir().display(),
@@ -651,7 +670,9 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
                             }
                         }
                         SyncCommand::TriggerFullScan => {
-                            if source_connectivity.is_online() {
+                            if !isolated(&mut reachability) {
+                                state.mark_needs_catchup_scan();
+                            } else if source_connectivity.is_online() {
                                 let _mirror_work = crate::backup::MirrorWork::begin();
                                 match engine.run_cancellable_full_scan(reachability.active_dest(), &cancellation) {
                                     Ok(ScanOutcome::Success { synced }) => {
@@ -697,6 +718,14 @@ pub fn start_sync_worker<E: SyncEngine + 'static>(
 
                 let now = Instant::now();
 
+                if reachability.is_dest_online() && !protected.is_empty()
+                    && (state.should_prune_archive(now) || !queue.is_empty()
+                        || verification.as_ref().is_some_and(|schedule| schedule.due(now))
+                        || state.needs_catchup_scan())
+                    && !isolated(&mut reachability)
+                {
+                    state.mark_needs_catchup_scan();
+                }
                 // Periodic archive pruning if destination is online
                 if reachability.is_dest_online() && state.should_prune_archive(now) {
                     state.record_prune(now);
@@ -1458,6 +1487,46 @@ mod tests {
             engine.full_scans_count() > base_scans,
             "Queue overflow must trigger an additional catchup full scan after queue drains"
         );
+    }
+
+    #[test]
+    fn remapped_mirror_cannot_scan_or_prune_a_protected_root() {
+        for nested in [false, true] {
+            let root = tempdir().unwrap();
+            let source = root.path().join("source");
+            let mirror = root.path().join("mirror");
+            let backups = root.path().join("store").join("history");
+            for path in [&source, &mirror, &backups] {
+                fs::create_dir_all(path).unwrap();
+            }
+            let config = Config::builder(source).dest_dir(mirror.clone()).build();
+            let resolver = std::sync::Arc::new(crate::net::MockNetworkResolver::new());
+            let alternate = if nested {
+                backups.clone()
+            } else {
+                root.path().join("store")
+            };
+            resolver.set_alternate_path(mirror, alternate);
+            let engine = MockSyncEngine::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = SyncWorkerContext::new(
+                0,
+                TargetSyncConfig::try_from_config(&config).unwrap(),
+                engine.clone(),
+                rx,
+                None,
+                true,
+            )
+            .with_resolver(resolver);
+            tx.send(SyncCommand::TriggerFullScan).unwrap();
+            drop(tx);
+            start_guarded_worker(ctx, vec![backups])
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(engine.full_scans_count(), 0);
+            assert!(engine.prune_archive_calls().is_empty());
+        }
     }
 
     #[test]

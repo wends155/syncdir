@@ -1,6 +1,237 @@
 use super::*;
 use crate::backup::snapshot::test_hooks::{Event, with_hook};
 
+#[cfg(unix)]
+#[test]
+fn remapped_destination_is_rejected_before_metadata_initialization() {
+    let (root, source, destination) = fixture();
+    let parked = root.path().join("parked");
+    fs::write(source.join("project.bin"), b"source").unwrap();
+    fs::write(destination.join("sentinel"), b"original").unwrap();
+    let remapped = destination.clone();
+    let displaced = parked.clone();
+    let error = with_hook(
+        move |event| {
+            if matches!(event, Event::StoreStartup) {
+                fs::rename(&remapped, &displaced).unwrap();
+                fs::create_dir(&remapped).unwrap();
+                fs::write(remapped.join("sentinel"), b"replacement").unwrap();
+            }
+            Ok(())
+        },
+        || run(&spec(&source, &destination), "owner", "remap", false),
+    )
+    .unwrap_err();
+    assert!(error.contains("destination was remapped"), "{error}");
+    assert!(!destination.join(".syncdir").exists());
+    assert!(!parked.join(".syncdir").exists());
+    assert_eq!(fs::read(source.join("project.bin")).unwrap(), b"source");
+    assert_eq!(
+        fs::read(destination.join("sentinel")).unwrap(),
+        b"replacement"
+    );
+    assert_eq!(fs::read(parked.join("sentinel")).unwrap(), b"original");
+}
+
+#[cfg(unix)]
+#[test]
+fn swapped_grouping_directory_cannot_receive_a_verified_snapshot() {
+    let (root, source, destination) = fixture();
+    fs::write(source.join("project.bin"), b"source").unwrap();
+    let original = destination.join("2026/December");
+    let parked = root.path().join("parked");
+    let displaced = parked.clone();
+    let outcome = with_hook(
+        move |event| {
+            if let Event::Publish(path) = event {
+                let parent = path.parent().unwrap();
+                fs::rename(parent, &displaced).unwrap();
+                fs::create_dir(parent).unwrap();
+                fs::write(parent.join("sentinel"), b"replacement").unwrap();
+            }
+            Ok(())
+        },
+        || run(&spec(&source, &destination), "owner", "swap", false),
+    );
+    let error = outcome.unwrap_err();
+    assert!(
+        error.contains("publication parent identity changed"),
+        "{error}"
+    );
+    assert_eq!(
+        read_dir_paths(&original).unwrap(),
+        [original.join("sentinel")]
+    );
+    assert!(read_dir_paths(&parked).unwrap().is_empty());
+    assert_eq!(fs::read(original.join("sentinel")).unwrap(), b"replacement");
+    assert_eq!(fs::read(source.join("project.bin")).unwrap(), b"source");
+    let record: Record =
+        read_record(&destination.join(".syncdir/pending/project/swap/0000000001.json")).unwrap();
+    let staged = destination
+        .join(".syncdir/staging/swap")
+        .join(record.attempt_id);
+    assert_eq!(fs::read(staged.join("project.bin")).unwrap(), b"source");
+    assert!(
+        !destination
+            .join(".syncdir/manifests/project/swap.json")
+            .exists()
+    );
+}
+
+#[test]
+fn inaccessible_ancestor_fences_all_destination_writes() {
+    let (root, source, _) = fixture();
+    fs::write(source.join("project.bin"), b"source").unwrap();
+    let ancestor = root.path().join("protected");
+    let destination = ancestor.join("Backup");
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(destination.join("sentinel"), b"keep").unwrap();
+    let error = with_hook(
+        move |event| {
+            if matches!(event, Event::DirectoryOpen(path) if path == ancestor) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "ancestor denied",
+                ));
+            }
+            Ok(())
+        },
+        || run(&spec(&source, &destination), "owner", "denied", false),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("open backup destination: ancestor denied"),
+        "{error}"
+    );
+    assert_eq!(
+        read_dir_paths(&destination).unwrap(),
+        [destination.join("sentinel")]
+    );
+    assert_eq!(fs::read(destination.join("sentinel")).unwrap(), b"keep");
+    assert_eq!(fs::read(source.join("project.bin")).unwrap(), b"source");
+}
+
+#[test]
+fn latest_access_lost_during_unchanged_check_cannot_report_success() {
+    let (_root, source, destination) = fixture();
+    let spec = spec(&source, &destination);
+    fs::write(source.join("project.bin"), b"original").unwrap();
+    let (latest, created, _) = run(&spec, "owner", "baseline", false).unwrap();
+    assert!(created);
+    let record = destination.join(".syncdir/manifests/project/baseline.json");
+    let baseline = fs::read(&record).unwrap();
+    let denied_path = latest.clone();
+    let source_path = source.clone();
+    let mut source_scans = 0;
+    let error = with_hook(
+        move |event| {
+            if matches!(event, Event::InventoryDirectory(path) if path == source_path) {
+                source_scans += 1;
+            }
+            if matches!(event, Event::DirectoryOpen(path) if path == denied_path)
+                && source_scans == 2
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "latest access denied",
+                ));
+            }
+            Ok(())
+        },
+        || run(&spec, "owner", "check", false),
+    )
+    .unwrap_err();
+    assert!(error.contains("latest access denied"), "{error}");
+    assert!(!destination.join(".syncdir/pending/project/check").exists());
+    assert_eq!(fs::read(&record).unwrap(), baseline);
+    let mut checks = 0;
+    for operation in ["check", "next-check"] {
+        let (path, created, warning) = run(&spec, "owner", operation, false).unwrap();
+        assert_eq!(path, latest);
+        assert!(!created && warning.is_empty());
+        checks += 1;
+    }
+    assert_eq!(checks, 2);
+    assert_eq!(read_dir_paths(record.parent().unwrap()).unwrap(), [record]);
+    assert_eq!(fs::read(latest.join("project.bin")).unwrap(), b"original");
+    assert!(!latest.with_file_name("Project_02").exists());
+}
+
+#[test]
+fn simultaneous_writers_keep_one_owner_and_publish_distinct_folders() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let (root, source, destination) = fixture();
+    let first = spec(&source, &destination);
+    fs::write(source.join("project.bin"), b"first").unwrap();
+    let other_source = root.path().join("Second");
+    fs::create_dir(&other_source).unwrap();
+    fs::write(other_source.join("project.bin"), b"second").unwrap();
+    let mut second = spec(&other_source, &destination);
+    second.job_id = "second";
+    let (waiting, reached_publish) = sync_channel(0);
+    let (resume, can_publish) = sync_channel(0);
+
+    let (winner, contender, same_job) = std::thread::scope(|scope| {
+        let first = &first;
+        let writer = scope.spawn(move || {
+            with_hook(
+                move |event| {
+                    if matches!(event, Event::Publish(_)) {
+                        waiting.send(()).unwrap();
+                        can_publish.recv_timeout(Duration::from_secs(20)).unwrap();
+                    }
+                    Ok(())
+                },
+                || run(first, "owner", "first", false),
+            )
+        });
+        reached_publish
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        let contender = run(&second, "second-owner", "second", false);
+        let same_job = run(first, "foreign-owner", "foreign", false);
+        resume.send(()).unwrap();
+        (writer.join().unwrap().unwrap().0, contender, same_job)
+    });
+    for error in [contender.unwrap_err(), same_job.unwrap_err()] {
+        assert!(error.contains("acquire destination lock"), "{error}");
+    }
+    let rejected = run(&first, "foreign-owner", "foreign", false).unwrap_err();
+    assert!(rejected.contains("different owner"), "{rejected}");
+    let (runner_up, created, _) = run(&second, "second-owner", "second", false).unwrap();
+    assert!(created);
+    assert_eq!(runner_up, winner.with_file_name("Project_02"));
+    for _ in 0..2 {
+        for (spec, owner, operation, path, bytes) in [
+            (&first, "owner", "first", &winner, b"first".as_slice()),
+            (
+                &second,
+                "second-owner",
+                "second",
+                &runner_up,
+                b"second".as_slice(),
+            ),
+        ] {
+            assert_eq!(&run(spec, owner, operation, false).unwrap().0, path);
+            assert_eq!(read_dir_paths(path).unwrap(), [path.join("project.bin")]);
+            assert_eq!(fs::read(path.join("project.bin")).unwrap(), bytes);
+            assert_eq!(fs::read(spec.source.join("project.bin")).unwrap(), bytes);
+            let metadata = destination.join(".syncdir");
+            let claim: Owner =
+                read_record(&metadata.join("jobs").join(format!("{}.json", spec.job_id))).unwrap();
+            assert_eq!(claim.owner, owner);
+            let receipt = metadata.join("manifests").join(spec.job_id);
+            assert_eq!(
+                read_dir_paths(&receipt).unwrap(),
+                [receipt.join(format!("{operation}.json"))]
+            );
+        }
+    }
+    assert!(!winner.with_file_name("Project_03").exists());
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Failure {
     StageWrite,

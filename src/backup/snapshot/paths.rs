@@ -17,6 +17,11 @@ pub(super) fn component(text: &str) -> bool {
         && !text.chars().any(|ch| ch.is_ascii_control())
         && text.encode_utf16().count() <= 255
         && is_safe_relative_path(Path::new(text))
+        && text.split_once('.').is_none_or(|(stem, _)| {
+            // Win32 also ignores spaces between a device name and its extension.
+            let trimmed = stem.trim_end_matches(' ');
+            trimmed == stem || trimmed.is_empty() || is_safe_relative_path(Path::new(trimmed))
+        })
 }
 
 pub(super) fn relative(text: &str) -> Result<PathBuf, String> {
@@ -128,6 +133,8 @@ pub(in crate::backup) struct Directory {
 }
 
 pub(in crate::backup) fn directory(path: &Path) -> io::Result<Directory> {
+    #[cfg(test)]
+    super::test_hooks::check(super::test_hooks::Event::DirectoryOpen(path))?;
     if !metadata(path)?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,

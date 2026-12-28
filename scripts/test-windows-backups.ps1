@@ -306,6 +306,55 @@ function Test-Mirror([string] $Label) {
     if ($Label -eq 'concurrent') { $report.ConcurrentMirrorDelayMs = $latency.ElapsedMilliseconds }
 }
 
+function Test-PartialStartup($Expected) {
+    $journalHash = (Get-FileHash -LiteralPath $journal).Hash
+    $history = Get-Inventory $destination
+    $before = Get-LogText
+    $journalLock = Join-Path (Split-Path $journal) 'backup_state.lock'
+    $lease = [IO.File]::Open($journalLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+    try {
+        # Leave the file openable and conflict with the manager's exclusive byte-range lock.
+        $lease.Lock(0, 1)
+        $failed = Start-Fixture
+        if (!$failed.WaitForExit(20000) -or $failed.ExitCode -ne 1) {
+            throw 'Expected a bounded startup error when the backup journal is locked.'
+        }
+        $failureLog = (Get-LogText).Substring($before.Length)
+        if ($failureLog -notmatch '(?s)Starting sync worker thread for target.*?SyncDaemon shutdown complete.*?Could not start or run syncdir.*?Lock backup journal' -or
+            $failureLog -match 'Tray menu ready|Staging backup snapshot|Backup journal recorded completion') {
+            throw 'Expected the mirror to start and drain before the journal lock failure was reported.'
+        }
+        if (Get-FixtureProcesses) { throw 'The failed initialization left a fixture process running.' }
+        Assert-Inventory $destination $history
+        Assert-Inventory $project $Expected
+        if ((Get-FileHash -LiteralPath $journal).Hash -ne $journalHash) {
+            throw 'The failed initialization modified the existing journal.'
+        }
+    } finally {
+        $lease.Dispose()
+    }
+
+    $instance = Start-Fixture
+    $actions = Get-TrayActions
+    Wait-CleanExit (Start-Fixture)
+    $running = @(Get-FixtureProcesses)
+    try {
+        if ($running.Count -ne 1 -or $running[0].Id -ne $instance.Id) {
+            throw 'Expected exactly one live replacement after the failed startup.'
+        }
+    } finally {
+        foreach ($process in $running) { $process.Dispose() }
+    }
+    Test-Mirror 'partial-start-replacement'
+    Invoke-Action Force
+    Wait-Results 2 0
+    Assert-Snapshots 2 $Expected
+    Invoke-Action Exit
+    Wait-CleanExit $instance
+    if (Get-FixtureProcesses) { throw 'The replacement left a fixture process running.' }
+    Add-Pass 'P5' 'A locked journal failed combined startup after the mirror started. Mirror shutdown preceded the error, backup history was preserved, and one immediate replacement mirrored content and committed one new snapshot.'
+}
+
 function Test-Mode([switch] $Combined) {
     $mode = if ($Combined) { 'Combined' } else { 'BackupOnly' }
     $root = Join-Path $fixture $mode
@@ -464,6 +513,7 @@ time = "$checkTime"
 
         if (!$Combined -and !$Smoke) { Test-OfflineRestore $expected }
         if ($Combined -and !$Smoke) {
+            Test-PartialStartup $expected
             # Downgrade only with the saved legacy projection and the same disposable profile.
             $dbHash = (Get-FileHash -LiteralPath $journal).Hash
             $history = Get-Inventory $destination
@@ -497,7 +547,7 @@ time = "$checkTime"
         $events = foreach ($name in 'Backup menu ready', 'Staging backup snapshot', 'Backup verified unchanged',
             'Backup snapshot verified and committed', 'Backup journal recorded completion',
             'Backup attempt deferred', 'Backup controller stopped', 'Configuration reload failed',
-            'syncdir daemon shut down cleanly') {
+            'SyncDaemon shutdown complete', 'Lock backup journal', 'syncdir daemon shut down cleanly') {
             [pscustomobject] @{ Event = $name; Count = [regex]::Matches($log, $name).Count }
         }
         $report[$mode] = $events

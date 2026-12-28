@@ -221,7 +221,7 @@ fn physical_overlap(a: &Path, b: &Path) -> bool {
     (a == l && ancestor(&left, r)) || (b == r && ancestor(&right, l))
 }
 
-fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
+pub(crate) fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
     let right = aliases(b, resolver);
     aliases(a, resolver)
         .iter()
@@ -559,9 +559,27 @@ impl ApplicationConfig {
             .flat_map(Config::resolved_dest_dirs)
             .map(|d| DestinationState::new(d, ConnectivityState::Offline))
             .collect();
+        // Recheck the active mirror target after drive mappings change, including
+        // when a backup job is disabled but its history is still present.
+        let mut protected = Vec::new();
+        if !self.jobs.is_empty() && self.sync.is_some() {
+            protected.extend([Config::default_app_dir()?, state_dir()?]);
+            for job in &self.jobs {
+                protected.extend([job.source_dir.clone(), job.destination_dir.clone()]);
+            }
+        }
         let daemon = self
             .sync
-            .map(|cfg| SyncDaemon::start(cfg, app_dir, Some(observer)))
+            .map(|cfg| {
+                SyncDaemon::start_guarded(
+                    crate::daemon::SqliteEngineFactory,
+                    cfg,
+                    app_dir,
+                    Some(observer),
+                    Arc::new(Win32NetworkResolver),
+                    &protected,
+                )
+            })
             .transpose()?;
         let handler = Arc::new(DaemonTrayHandler::application(
             config_path,

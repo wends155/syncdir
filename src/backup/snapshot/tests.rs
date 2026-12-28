@@ -535,7 +535,11 @@ fn interrupted_receipt_retry_can_reconcile_the_prior_staged_intent() {
     assert_eq!(first, second);
     assert_eq!(fs::read(first.join("export")).unwrap(), b"export");
     assert_eq!(
-        Store::open(&destination).unwrap().catalog().unwrap().len(),
+        Store::open(&destination, None)
+            .unwrap()
+            .catalog()
+            .unwrap()
+            .len(),
         1
     );
 }

@@ -36,12 +36,15 @@ fn path_lengths_and_tokens_use_windows_components_and_utf16_units() {
     assert!(paths::relative(&format!("{full}b")).is_err());
     assert!(suffix(&max, 1).is_ok());
     assert!(suffix(&max, 2).is_err());
+    assert!(paths::component("ordinary .txt"));
     for reserved in [
         "archive",
         "ArChIvE",
         ".SYNCDir",
         "COM¹.txt",
+        "COM¹ .bin",
         "LPT²",
+        "NUL .txt",
         "con",
         "AUX ",
     ] {
@@ -52,6 +55,79 @@ fn path_lengths_and_tokens_use_windows_components_and_utf16_units() {
             );
         }
     }
+}
+
+#[test]
+fn generated_templates_and_suffixes_stay_below_the_destination() {
+    use chrono::TimeZone;
+
+    let (_root, source, destination) = fixture();
+    let mut spec = spec(&source, &destination);
+    for (year, month, day, date, weekday) in [
+        (2024, 2, 29, "2024-02-29", "Thursday"),
+        (2026, 12, 31, "2026-12-31", "Thursday"),
+        (2027, 1, 1, "2027-01-01", "Friday"),
+    ] {
+        let at = Local
+            .with_ymd_and_hms(year, month, day, 12, 34, 56)
+            .unwrap();
+        for job in ["Engineering", "eNGINEERING", "工程🔧"] {
+            spec.job_name = job;
+            for (template, expected) in [
+                (
+                    "{job_name}/{YYYY}-{MM}-{DD}\\{source_name}",
+                    format!("{job}/{date}/Project"),
+                ),
+                (
+                    "{weekday}\\{job_name}/{source_name}_{HH}-{mm}-{ss}",
+                    format!("{weekday}/{job}/Project_12-34-56"),
+                ),
+            ] {
+                spec.pattern = template;
+                let base = paths::expand(&spec, &at).unwrap();
+                assert_eq!(base, expected);
+                for (revision, extension) in [(1, ""), (2, "_02"), (10, "_10"), (100, "_100")] {
+                    let name = suffix(&base, revision).unwrap();
+                    assert_eq!(name, format!("{expected}{extension}"));
+                    let relative = paths::published_relative(&name).unwrap();
+                    let full = destination.join(relative);
+                    assert_eq!(
+                        full.strip_prefix(&destination)
+                            .unwrap()
+                            .components()
+                            .count(),
+                        3
+                    );
+                }
+            }
+        }
+        for bad in [
+            "{bogus}",
+            "{YYYY",
+            "YYYY}",
+            "{yyyy}",
+            "{MM}}",
+            "{job_name}//{DD}",
+            "\\{job_name}",
+            "{job_name}/../{DD}",
+            "C:\\{DD}",
+            "ArChIvE/{YYYY}",
+            "{job_name}/con.txt",
+            "{job_name}/.SynCDir",
+            "{job_name}/{YY}. ",
+        ] {
+            spec.pattern = bad;
+            assert!(paths::expand(&spec, &at).is_err(), "{bad}");
+        }
+    }
+
+    fs::write(source.join("project.bin"), b"original").unwrap();
+    spec.pattern = "2026/December/Project";
+    let (first, _, _) = run(&spec, "owner", "original", false).unwrap();
+    spec.pattern = "2026/December/pROJECT";
+    let (alias, created, _) = run(&spec, "owner", "case-alias", true).unwrap();
+    assert!(created);
+    assert_eq!(alias, first.with_file_name("pROJECT_02"));
 }
 
 #[test]
@@ -257,6 +333,148 @@ fn source_rescan_and_stage_inventory_reject_mutations_before_publication() {
         }
         assert!(original.is_file());
         assert!(source.join("Empty").is_dir());
+    }
+}
+
+#[test]
+fn nested_inventory_error_and_truncated_scan_cannot_publish() {
+    for truncate in [false, true] {
+        let (_root, source, destination) = fixture();
+        let spec = spec(&source, &destination);
+        let nested = source.join("Working");
+        fs::create_dir(&nested).unwrap();
+        let payload = nested.join("payload");
+        fs::write(&payload, b"old bytes").unwrap();
+        for name in ["second", "third", "fourth"] {
+            fs::write(nested.join(name), name).unwrap();
+        }
+        let (first, _, _) = run(&spec, "owner", "baseline", false).unwrap();
+        let baseline = destination.join(".syncdir/manifests/project/baseline.json");
+        let baseline_record = fs::read(&baseline).unwrap();
+        let unrelated = destination.join("foreign");
+        fs::write(&unrelated, b"keep").unwrap();
+        fs::write(&payload, b"new bytes").unwrap();
+        let mut reads = 0;
+        let error = with_hook(
+            move |event| {
+                if let Event::InventoryEntry(path) = event
+                    && path.parent() == Some(nested.as_path())
+                {
+                    reads += 1;
+                    if reads == 3 {
+                        if truncate {
+                            OMIT_DIRECTORY_ENTRY
+                                .with(|omit| *omit.borrow_mut() = Some(path.into()));
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "nested enumeration denied",
+                            ));
+                        }
+                    } else if truncate && reads <= 4 {
+                        OMIT_DIRECTORY_ENTRY.with(|omit| *omit.borrow_mut() = None);
+                    }
+                }
+                Ok(())
+            },
+            || run(&spec, "owner", "interrupted", false),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains(if truncate {
+                "inventories do not match"
+            } else {
+                "inventory source: nested enumeration denied"
+            }),
+            "{error}"
+        );
+        assert_eq!(fs::read(&payload).unwrap(), b"new bytes");
+        assert_eq!(
+            fs::read(first.join("Working/payload")).unwrap(),
+            b"old bytes"
+        );
+        assert_eq!(fs::read(&baseline).unwrap(), baseline_record);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert!(!first.with_file_name("Project_02").exists());
+        assert!(
+            !destination
+                .join(".syncdir/pending/project/interrupted")
+                .exists()
+        );
+        assert_eq!(read_dir_paths(baseline.parent().unwrap()).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn independent_inventory_matches_nested_hidden_and_empty_payloads() {
+    let (_root, source, destination) = fixture();
+    fs::create_dir_all(source.join("Working/Empty")).unwrap();
+    let hidden = source.join("Working/hidden.bin");
+    fs::write(&hidden, b"hidden data").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        let output = std::process::Command::new("attrib")
+            .arg("+H")
+            .arg(&hidden)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "attrib: {output:?}");
+        assert_ne!(fs::metadata(&hidden).unwrap().file_attributes() & 2, 0);
+    }
+    fs::write(source.join("zero"), []).unwrap();
+    fs::write(source.join("Working/large.bin"), vec![0xa5; 180_000]).unwrap();
+
+    let (published, created, warning) =
+        run(&spec(&source, &destination), "owner", "nested", false).unwrap();
+    assert!(created && warning.is_empty());
+
+    type Inventory = Vec<(PathBuf, Option<(usize, blake3::Hash)>)>;
+
+    fn independently_read(root: &Path, directory: &Path, inventory: &mut Inventory) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            if entry.file_type().unwrap().is_dir() {
+                inventory.push((relative, None));
+                independently_read(root, &path, inventory);
+            } else {
+                let bytes = fs::read(path).unwrap();
+                inventory.push((relative, Some((bytes.len(), blake3::hash(&bytes)))));
+            }
+        }
+    }
+
+    let inventory = |root: &Path| {
+        let mut entries = Vec::new();
+        independently_read(root, root, &mut entries);
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    };
+    let expected = inventory(&source);
+    assert_eq!(expected.len(), 5);
+    assert_eq!(inventory(&published), expected);
+    let record: Record =
+        read_record(&destination.join(".syncdir/manifests/project/nested.json")).unwrap();
+    assert_eq!(record.manifest.files, 3);
+    assert_eq!(record.manifest.bytes, 180_011);
+    for (path, payload) in expected {
+        let entry = record
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| paths::relative(&entry.path).unwrap() == path)
+            .unwrap();
+        match payload {
+            Some((len, hash)) => {
+                assert_eq!(entry.kind, manifest::EntryKind::File);
+                assert_eq!(entry.bytes, len as u64);
+                assert_eq!(entry.hash, hash.to_hex().to_string());
+            }
+            None => assert_eq!(entry.kind, manifest::EntryKind::Directory),
+        }
     }
 }
 

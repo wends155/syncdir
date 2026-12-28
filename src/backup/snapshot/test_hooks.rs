@@ -3,6 +3,10 @@ use std::io;
 use std::path::Path;
 
 pub(super) enum Event<'a> {
+    StoreStartup,
+    DirectoryOpen(&'a Path),
+    InventoryDirectory(&'a Path),
+    InventoryEntry(&'a Path),
     StageWrite,
     StageFlush(&'a Path),
     StageVerify(&'a Path),

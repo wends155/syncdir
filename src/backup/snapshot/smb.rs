@@ -29,7 +29,7 @@ fn loopback_publication() {
     };
     let guard = &control.join("Backing/Snapshots");
     if mode == "ownership" {
-        let store = Store::open(&destination).unwrap();
+        let store = Store::open(&destination, None).unwrap();
         assert!(
             store
                 .claim("loopback", "second-owner")
@@ -71,7 +71,7 @@ fn loopback_publication() {
         return;
     }
     if mode == "busy" {
-        let error = Store::open(&destination)
+        let error = Store::open(&destination, None)
             .err()
             .expect("second process acquired the root");
         assert!(error.contains("destination lock"), "{error}");
@@ -136,7 +136,7 @@ fn loopback_publication() {
             fs::read(path.join("payload.bin")).unwrap(),
             fs::read(source.join("payload.bin")).unwrap()
         );
-        let store = Store::open(&destination).unwrap();
+        let store = Store::open(&destination, None).unwrap();
         let catalog = store.catalog().unwrap();
         assert_eq!(
             catalog

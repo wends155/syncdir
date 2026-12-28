@@ -109,9 +109,19 @@ fn walk(
 ) -> io::Result<()> {
     let _directory = paths::directory(root)?;
     paths::require_ordinary_streams(root)?;
+    #[cfg(test)]
+    super::test_hooks::check(super::test_hooks::Event::InventoryDirectory(root))?;
     for item in fs::read_dir(root)? {
         check_cancel(cancel)?;
         let item = item?;
+        let path = item.path();
+        #[cfg(test)]
+        {
+            super::test_hooks::check(super::test_hooks::Event::InventoryEntry(&path))?;
+            if super::OMIT_DIRECTORY_ENTRY.with(|omit| omit.borrow().as_ref() == Some(&path)) {
+                continue;
+            }
+        }
         let name = item.file_name();
         let name = name
             .to_str()
@@ -119,7 +129,6 @@ fn walk(
         if !paths::component(name) {
             return Err(invalid(format!("unsafe project path component {name:?}")));
         }
-        let path = item.path();
         let data = paths::metadata(&path)?;
         let entry_path = if relative.is_empty() {
             name.to_owned()

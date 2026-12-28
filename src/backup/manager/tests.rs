@@ -991,6 +991,34 @@ fn journal_and_publication_crash_matrix() {
                 fs::read(spec.destination_dir.join("foreign")).unwrap(),
                 b"preserve"
             );
+            // A folder count alone cannot prove that the local and remote
+            // commits refer to the same operation after two restarts.
+            let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+            let completed = db
+                .prepare("SELECT operation FROM completions")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let manifests = spec.destination_dir.join(".syncdir/manifests/crash");
+            let expected = usize::from(boundary != "before-request" && !lost_receipts);
+            assert_eq!(completed.len(), expected, "{boundary}");
+            if manifests.try_exists().unwrap() {
+                assert_eq!(
+                    fs::read_dir(&manifests).unwrap().count(),
+                    expected,
+                    "{boundary}"
+                );
+            }
+            for id in completed {
+                let record: serde_json::Value = serde_json::from_slice(
+                    &fs::read(manifests.join(format!("{id}.json"))).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(record["operation_id"], id);
+                assert_eq!(record["status"], "committed");
+            }
             let copies = fs::read_dir(&spec.destination_dir)
                 .unwrap()
                 .filter(|entry| {

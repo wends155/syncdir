@@ -354,23 +354,31 @@ struct Store<'a> {
     manifests: PathBuf,
     groups: PathBuf,
     lock: File,
-    _pins: Vec<Directory>,
+    destination_pins: Vec<Directory>,
+    metadata_pin: Directory,
+    _metadata_pins: Vec<Directory>,
 }
 
 impl<'a> Store<'a> {
-    fn open(destination: &'a Path) -> Result<Self, String> {
-        let mut pins =
+    fn open(destination: &'a Path, expected: Option<&[Directory]>) -> Result<Self, String> {
+        let destination_pins =
             paths::ancestors(destination).map_err(|e| context("open backup destination", e))?;
-        let destination_id = pins
+        if expected.is_some_and(|expected| {
+            !destination_pins
+                .iter()
+                .map(|pin| &pin.identity)
+                .eq(expected.iter().map(|pin| &pin.identity))
+        }) {
+            return Err("blocked: destination was remapped during startup".into());
+        }
+        let destination_id = destination_pins
             .last()
             .ok_or("blocked: missing destination identity")?
             .identity
             .clone();
         let root = destination.join(paths::METADATA);
-        pins.push(
-            paths::create_or_open_directory(&root)
-                .map_err(|e| context("open destination metadata", e))?,
-        );
+        let metadata_pin = paths::create_or_open_directory(&root)
+            .map_err(|e| context("open destination metadata", e))?;
         let protocol = root.join("protocol.json");
         if optional_metadata(&protocol)?.is_none() && !uninitialized(&root)? {
             return Err(
@@ -402,8 +410,9 @@ impl<'a> Store<'a> {
         let pending = root.join("pending");
         let manifests = root.join("manifests");
         let groups = root.join("groups");
+        let mut metadata_pins = Vec::new();
         for entry in [&staging, &pending, &manifests, &groups] {
-            pins.push(
+            metadata_pins.push(
                 paths::create_or_open_directory(entry)
                     .map_err(|e| context("open destination metadata", e))?,
             );
@@ -417,7 +426,9 @@ impl<'a> Store<'a> {
             manifests,
             groups,
             lock,
-            _pins: pins,
+            destination_pins,
+            metadata_pin,
+            _metadata_pins: metadata_pins,
         })
     }
 
@@ -457,13 +468,47 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    fn validate_destination(&self) -> Result<(), String> {
+        let current = paths::ancestors(&self.root)
+            .map_err(|error| format!("uncertain: cannot reopen destination metadata: {error}"))?;
+        if !current.iter().map(|pin| &pin.identity).eq(self
+            .destination_pins
+            .iter()
+            .chain([&self.metadata_pin])
+            .map(|pin| &pin.identity))
+        {
+            return Err("uncertain: backup destination identity changed".into());
+        }
+        Ok(())
+    }
+
+    fn validate_publication_parent(
+        &self,
+        parent: &Path,
+        groups: &[Directory],
+    ) -> Result<(), String> {
+        let current = paths::ancestors(parent).map_err(|error| {
+            format!("uncertain: cannot reopen snapshot publication parent: {error}")
+        })?;
+        if !current.iter().map(|pin| &pin.identity).eq(self
+            .destination_pins
+            .iter()
+            .chain(groups)
+            .map(|pin| &pin.identity))
+        {
+            return Err("uncertain: snapshot publication parent identity changed".into());
+        }
+        Ok(())
+    }
+
     fn validate_lock(&self) -> Result<(), String> {
         #[cfg(test)]
         test_hooks::check(test_hooks::Event::LockValidation)
             .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
         self.lock
             .sync_all()
-            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))
+            .map_err(|error| format!("uncertain: cannot validate destination lock: {error}"))?;
+        self.validate_destination()
     }
 
     fn manifest_path(&self, job: &str, operation: &str) -> PathBuf {
@@ -1089,11 +1134,12 @@ fn run(
     } else {
         None
     };
-    let store = Store::open(spec.destination)?;
-    if &store.destination_id != destination_id {
-        return Err("blocked: destination was remapped during startup".into());
-    }
+    #[cfg(test)]
+    test_hooks::check(test_hooks::Event::StoreStartup)
+        .map_err(|error| context("open destination store", error))?;
+    let store = Store::open(spec.destination, Some(&destination_pins))?;
     local.verify_destination(spec.destination)?;
+    store.validate_destination()?;
     store.claim(spec.job_id, request.owner)?;
     let catalog = store.catalog()?;
     if let Some(prior) = prior {
@@ -1136,10 +1182,18 @@ fn run(
                     return Err("source changed while checking for an unchanged snapshot".into());
                 }
                 store.validate_lock()?;
-                tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Backup verified unchanged");
                 let path = store
                     .destination
                     .join(paths::published_relative(&latest.final_path)?);
+                let pins = paths::ancestors(&path).map_err(|error| {
+                    context("reopen latest snapshot after unchanged check", error)
+                })?;
+                if pins.last().map(|pin| &pin.identity) != Some(&latest.directory_id) {
+                    return Err(
+                        "uncertain: latest snapshot identity changed during unchanged check".into(),
+                    );
+                }
+                tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Backup verified unchanged");
                 return Ok((path, false, String::new()));
             }
             if source.files <= latest.manifest.files / 2
@@ -1152,6 +1206,7 @@ fn run(
         }
     }
 
+    store.validate_destination()?;
     let staging_operation = store.staging.join(request.operation);
     let _staging_operation = paths::create_or_open_directory(&staging_operation)
         .map_err(|error| context("open staging operation directory", error))?;
@@ -1177,6 +1232,7 @@ fn run(
     let directory_id = staging_pin.identity.clone();
     drop(staging_pin);
 
+    store.validate_lock()?;
     let manifest_job = store.manifests.join(spec.job_id);
     let _manifest_job = paths::create_or_open_directory(&manifest_job)
         .map_err(|error| context("open job manifest directory", error))?;
@@ -1225,7 +1281,7 @@ fn run(
         warning,
     };
 
-    let _group_pins = store.group_pins(&base, &catalog)?;
+    let group_pins = store.group_pins(&base, &catalog)?;
     for number in 1..=10_000 {
         let name = suffix(&base, number)?;
         if !available(&store, &name, &catalog)? {
@@ -1265,12 +1321,18 @@ fn run(
             .destination
             .join(paths::published_relative(&record.final_path)?);
         store.validate_lock()?;
-        #[cfg(not(test))]
+        #[cfg(test)]
+        test_hooks::check(test_hooks::Event::Publish(&final_path)).map_err(|error| {
+            format!("uncertain: exclusive directory publication failed: {error}")
+        })?;
+        let parent = final_path
+            .parent()
+            .ok_or("blocked: final folder has no parent")?;
+        store.validate_publication_parent(parent, &group_pins)?;
         let publication = paths::rename_exclusive(&staging, &final_path);
         #[cfg(test)]
-        let publication = test_hooks::check(test_hooks::Event::Publish(&final_path))
-            .and_then(|()| paths::rename_exclusive(&staging, &final_path))
-            .and_then(|()| test_hooks::check(test_hooks::Event::Published(&final_path)));
+        let publication =
+            publication.and_then(|()| test_hooks::check(test_hooks::Event::Published(&final_path)));
         match publication {
             Ok(()) => {
                 #[cfg(test)]
