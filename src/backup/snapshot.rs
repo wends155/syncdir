@@ -1322,17 +1322,17 @@ fn run(
             .join(paths::published_relative(&record.final_path)?);
         store.validate_lock()?;
         #[cfg(test)]
-        test_hooks::check(test_hooks::Event::Publish(&final_path)).map_err(|error| {
-            format!("uncertain: exclusive directory publication failed: {error}")
-        })?;
+        let publication = test_hooks::check(test_hooks::Event::Publish(&final_path));
         let parent = final_path
             .parent()
             .ok_or("blocked: final folder has no parent")?;
         store.validate_publication_parent(parent, &group_pins)?;
+        #[cfg(not(test))]
         let publication = paths::rename_exclusive(&staging, &final_path);
         #[cfg(test)]
-        let publication =
-            publication.and_then(|()| test_hooks::check(test_hooks::Event::Published(&final_path)));
+        let publication = publication
+            .and_then(|()| paths::rename_exclusive(&staging, &final_path))
+            .and_then(|()| test_hooks::check(test_hooks::Event::Published(&final_path)));
         match publication {
             Ok(()) => {
                 #[cfg(test)]
