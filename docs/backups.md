@@ -1,6 +1,6 @@
 # Scheduled project backups
 
-This development build adds independent full-folder backups. Published v0.1.15 supports real-time mirrors only. A mirror updates its destination in place. A backup creates a separate dated folder you can open in Explorer. No scheduled backup removes a completed folder. Allow space for every revision plus an in-progress copy and metadata.
+Starting with v0.2.0, you can schedule full-folder backups independently of real-time mirrors. Existing v0.1.15 mirror configurations work unchanged. A mirror updates its destination in place. A backup creates a separate dated folder you can open in Explorer. No scheduled backup removes a completed folder. Allow space for every revision plus an in-progress copy and metadata.
 
 ## Choose a source
 
@@ -92,6 +92,6 @@ For interrupted operations and downgrade guidance, see [Troubleshooting](../TROU
 
 ## Upgrading a development build
 
-Exit the previous build and save the config and complete local state together before upgrading. This candidate upgrades an existing v1 backup journal to v2. Finish pending work in the original preview before upgrading. For interrupted v1 attempts, the new build can verify an existing publication but will stop for review if the outcome cannot be proved. Older backup previews cannot read that journal. Keep the upgraded state intact. For a return to the official v0.1.15 mirror, follow the [downgrade procedure](../TROUBLESHOOTING.md#scheduled-backups).
+Exit the previous build and save the config and complete local state together before upgrading. Version 0.2.0 upgrades an existing v1 backup journal to v2. Finish pending work in the original preview before upgrading. For interrupted v1 attempts, the new build can verify an existing publication but will stop for review if the outcome cannot be proved. Older backup previews cannot read that journal. Keep the upgraded state intact. For a return to the official v0.1.15 mirror, follow the [downgrade procedure](../TROUBLESHOOTING.md#scheduled-backups).
 
 Use a single consistent spelling for each destination. Keep local working directories outside the backing folders of network shares used by syncdir. Windows can expose the same storage under different server aliases or mapped drives. Some devices hide parent paths or report different identities. Verify path isolation and storage behavior with the [site acceptance record](backup-acceptance.md) before deployment.

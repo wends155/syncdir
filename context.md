@@ -433,6 +433,6 @@ The previous source-only skip could leave a shortened target untouched. The work
 
 Archive names carry the deletion time because renaming can preserve old filesystem timestamps. Entries of uncertain age are protected even if cleanup cannot reach its size limit. The [recovery scenarios](spec.md#recovery-acceptance-criteria) track incomplete directory reporting, archive namespace collisions and outstanding live SMB validation.
 
-## Scheduled backup development
+## Scheduled backups in v0.2.0
 
-The application reads one config.toml. Backup jobs preserve independent, full revisions and use a separate local journal and destination metadata. Existing mirror settings remain top-level and optional as a complete group. Keep historical backup removal outside this milestone. See the [implementation plan](proposal/implementation_plan_v0.2.0.md) and [operator guide](docs/backups.md).
+The application reads one config.toml. Backup jobs preserve independent, full revisions and use a separate local journal and destination metadata. Existing mirror settings remain top-level and optional as a complete group. Version 0.2.0 keeps completed snapshots indefinitely. See the [implementation plan](proposal/implementation_plan_v0.2.0.md) and [operator guide](docs/backups.md).

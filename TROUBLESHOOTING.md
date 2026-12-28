@@ -42,7 +42,7 @@ If no entry exists, check independent backups. Ordinary overwrites are not archi
 
 ## Scheduled backups
 
-See the [backup guide](docs/backups.md) for the development configuration and restore procedure.
+See the [backup guide](docs/backups.md) for the v0.2.0 configuration and restore procedure.
 
 | Symptom | Check and recover |
 |---|---|

@@ -1,6 +1,8 @@
 # syncdir v0.2.0 remaining work and release decision
 
-**Current decision — keep the feature branch open.** Finish the outstanding P6 verification work before considering a release. Start with the pending documentation changes, then test the failure paths most likely to cause lost data or false success.
+**Release decision · 2026-12-28** — Proceed with v0.2.0. The plan below records pre-release work. The [site checks](../docs/backup-acceptance.md) for two workstations on the intended NAS or Windows share (M01) and sign-in, sleep, resume and rollback (M04) remain open. Validate throughput before deployment.
+
+The final code review build at `3e90cd6` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52216241400), [desktop tests](https://github.com/wends155/syncdir/actions/runs/52216244605) and [package checks](https://github.com/wends155/syncdir/actions/runs/52216247640). Its 100 MB and 1 GB probes took 11.214 s and 19.936 s, compared with 8.189 s and 10.766 s on `04d95ed`. These were different hosted machines. Repeat the comparison on the same hardware before attributing the difference to a code change.
 
 [Requirements](proposal_v0.2.0.md) · [Original objectives and test contracts](implementation_plan_v0.2.0.md) · [Execution checklist and evidence register](tasks_v0.2.0.md) · [Operator guide](../docs/backups.md)
 

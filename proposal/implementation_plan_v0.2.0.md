@@ -1,6 +1,6 @@
 # syncdir v0.2.0 implementation plan — Scheduled project backups
 
-**Status** — Core implementation is on the feature branch. Follow the [remaining work plan](next_steps_v0.2.0.md) for verification and release decisions.
+Historical implementation plan. See the [release decision](next_steps_v0.2.0.md) for outstanding site checks.
 
 **Baseline** — [v0.1.15](https://github.com/wends155/syncdir/tree/5f29a87) plus the [requirements proposal](proposal_v0.2.0.md) at `779f372` and the subsequent single-file configuration decision.
 

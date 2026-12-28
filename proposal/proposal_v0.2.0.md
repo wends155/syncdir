@@ -1,6 +1,6 @@
 # syncdir v0.2.0 proposal — Scheduled project backups and archival
 
-**Status** — Proposal for review before implementation planning. The released baseline is [v0.1.15](https://github.com/wends155/syncdir/tree/v0.1.15). The examples below describe proposed behavior and configuration.
+Historical requirements based on v0.1.15. See the [v0.2.0 guide](../docs/backups.md) for shipped behavior. Automatic ZIP archival and retention are deferred.
 
 An engineer should be able to recover a complete, dated set of files from Windows Explorer even after the working copy changes. Scheduled backups preserve project revisions independently of real-time synchronization. Once a job has a healthy snapshot, **keep its latest verified copy uncompressed, regardless of age**.
 

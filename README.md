@@ -1,18 +1,20 @@
 # syncdir
 
-> A lightweight Windows user-session background sync utility with block-level delta synchronization.
+> Windows tray utility for real-time folder synchronization and scheduled, verified backups.
 
-## Scheduled backups in development
+## Scheduled backups in v0.2.0
 
-The development branch supports **backup only**, **real-time sync only** or **both** in the same `%APPDATA%\syncdir\config.toml`. Append backup tables after the existing root settings. [Set up a project backup](docs/backups.md) for complete, dated folders with BLAKE3 verification. The published v0.1.15 executable does not include scheduled backups.
+Choose **backup only**, **real-time sync only** or **both** in the same `%APPDATA%\syncdir\config.toml`. Append backup tables after the existing root settings. [Set up a project backup](docs/backups.md) for complete, dated folders with BLAKE3 verification. If you downloaded the ZIP, open the [online backup guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md).
 
-For ABB and GE, use a folder containing completed vendor backups or exports by default. Working-folder snapshots are optional. Test with disposable files and verify recovery to a clean folder. Automatic compression and retention are outside this milestone.
+For ABB and GE, use a folder containing completed vendor backups or exports by default. Working-folder snapshots are optional. Test with disposable files and verify recovery to a clean folder. Backups skip unchanged content by default. Budget space for each full revision. There is no automatic ZIP compression or backup deletion.
 
 ## Overview
 
 `syncdir` is a lightweight, low-footprint Windows background utility that mirrors a local source folder to one or more target destination directories (such as local folders or mapped network shares) in real-time. It operates within the user login session to inherit appropriate permissions for accessing network drives.
 
-With the default settings, syncdir chooses a write strategy by file size.
+While you are signed in and syncdir is running, backup jobs can run daily, weekly or monthly. Test your share and sign-in behavior with the [site checklist](docs/backup-acceptance.md) before deployment.
+
+For real-time mirrors, syncdir chooses a write strategy by file size.
 - Files smaller than 10 MiB are staged beside the target and renamed after the configured checks.
 - Files 10 MiB or larger are segmented into 1 MiB blocks. When the destination still matches its cached snapshot, syncdir writes only changed blocks. Otherwise it rebuilds the file from the source.
 
@@ -22,16 +24,16 @@ With the default settings, syncdir chooses a write strategy by file size.
 2. In PowerShell, run the following from that folder. Adjust the version for a different release.
 
 ```powershell
-$zip = 'syncdir-v0.1.15-x86_64-windows.zip'
+$zip = 'syncdir-v0.2.0-x86_64-windows.zip'
 $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
-Expand-Archive $zip -DestinationPath .\syncdir-0.1.15
+Expand-Archive $zip -DestinationPath .\syncdir-0.2.0
 ```
 
 3. Exit any running instance. Start `syncdir.exe` from the extracted folder under the account that can access all shares. When upgrading, review your existing configuration first. Syncing can overwrite target edits.
-4. For a first test, use two separate, disposable directories. Add a file to the source, choose **Sync Now**, and compare both copies with `Get-FileHash`. Check `%APPDATA%\syncdir\logs` for errors. Logs rotate daily with up to seven files.
+4. For a first mirror test, use two separate, disposable directories. Add a file to the source, choose **Sync Now**, and compare both copies with `Get-FileHash`. Check `%APPDATA%\syncdir\logs` for errors. Logs rotate daily with up to seven files.
 
-**Upgrading from v0.1.14** — Choose **Exit** in the tray before replacing `syncdir.exe`. You can keep your configuration and cache. If you use **Start on System Startup**, keep the executable at the same path or run `--register-startup` from the new location to update the sign-in command.
+**Upgrading from v0.1.x** — Choose **Exit** in the tray before replacing `syncdir.exe`. You can keep your configuration and cache. If you use **Start on System Startup**, keep the executable at the same path or run `--register-startup` from the new location to update the sign-in command.
 
 ## Usage / Quick Start
 
@@ -43,7 +45,9 @@ Choose **View Logs** from the tray menu or open `%APPDATA%\syncdir\logs`. Choose
 
 ### Configuration
 
-`config.toml` structure and defaults:
+For backup-only operation, replace the generated mirror example with a [backup configuration](docs/backups.md). For both modes, keep the mirror settings first and append the backup tables below them.
+
+Mirror settings and defaults in `config.toml`
 ```toml
 # Source directory to sync
 source_dir = "C:/Users/Example/source_folder"
@@ -145,6 +149,8 @@ For integration details, refer to the library crate modules:
 - `syncdir::tray`: Tray-icon menus, tooltip state machine (`TrayState`), and event loops.
 
 ## Archive retention
+
+This cleanup applies only to deleted mirror files. Scheduled snapshots are kept until you remove them.
 
 The first component under `.syncdir_archive` records the time of deletion in epoch milliseconds and a four-digit nonce. Cleanup uses that time for nested files too. Files expire after 30 days. Above 10 GiB, cleanup can remove younger entries, oldest first. Unknown or future timestamps count toward the limit but are preserved with a warning. Review those entries manually if the archive stays over capacity.
 

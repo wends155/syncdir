@@ -1,12 +1,12 @@
 # Behavioral Specification: syncdir
  
-> Behavior baseline: [v0.1.15](https://github.com/wends155/syncdir/tree/v0.1.15)
+> Behavior baseline: [v0.2.0](https://github.com/wends155/syncdir/tree/v0.2.0)
  
 | Field | Value |
 |-------|-------|
 | **Project** | syncdir |
-| **Version** | 0.1.15 |
-| **Last Updated** | 2026-12-25 |
+| **Version** | 0.2.0 |
+| **Last Updated** | 2026-12-28 |
 
 ---
 
@@ -644,9 +644,9 @@ See [Windows CI](https://github.com/wends155/syncdir/actions/workflows/windows.y
 - `scripts/build-release.ps1`: Release compilation and artifact packaging with static MSVC CRT linking.
 - `scripts/test-windows-startup.ps1`: Startup, CLI and package regression checks on Windows.
 
-## Scheduled backup development contract
+## Scheduled backup contract
 
-The [backup guide](docs/backups.md) defines the accepted job tables and the [implementation plan](proposal/implementation_plan_v0.2.0.md) records the acceptance matrix. The v0.1.15 baseline above remains the compatibility control.
+The [backup guide](docs/backups.md) defines the accepted job tables and the [implementation plan](proposal/implementation_plan_v0.2.0.md) records the acceptance matrix. The v0.1.15 mirror configuration remains the compatibility control.
 
 - B01–B06 cover legacy, combined and backup-only modes, typed schedules, path safety and reload rejection. Check `tests/backup_config.rs` and `tests/backup_examples.rs`.
 - B07–B14 cover deterministic content inventory, forced copies, exclusive publication and interruption recovery. A successful revision includes the verified files and a separate committed manifest. Unknown access is not proof of deletion.

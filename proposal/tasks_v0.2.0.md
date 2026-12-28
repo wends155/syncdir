@@ -2,7 +2,7 @@
 
 [Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md) · [Remaining work and release decision](next_steps_v0.2.0.md)
 
-Implementation is on `feat/scheduled-backups-v0.2.0`. Checked file entries indicate work present on the branch. Unchecked entries include partial coverage and proposed file splits that were consolidated. Release approval remains pending.
+This checklist records work on the feature branch. Unchecked items include partial coverage and consolidated file splits. See the [release decision](next_steps_v0.2.0.md) for remaining deployment checks.
 
 The first integrated baseline at `ac7377f` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52023082359), [desktop](https://github.com/wends155/syncdir/actions/runs/52023085259) and [package checks](https://github.com/wends155/syncdir/actions/runs/52023088235). Recheck the branch head after recovery changes.
 

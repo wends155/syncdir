@@ -5,7 +5,7 @@ All notable changes to the `syncdir` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [v0.2.0] - 2026-12-28
 
 ### Added
 - Independent scheduled project snapshots with daily, weekly and monthly local schedules, catch-up, per-job manual actions and a forced copy option. Backup-only and combined configurations use the same TOML file.
@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Backup recovery now checks for missing publication history and lost destination locks. A damaged local journal or ambiguous workstation identity stops backup work for review.
+
+### Upgrade and deployment
+- Existing mirror configurations work unchanged. Backup preview users should finish pending jobs and save their local state before the one-way journal upgrade to v2.
+- Use completed ABB and GE exports and follow the vendor recovery procedure. File verification cannot establish project consistency or export freshness.
+- Unchanged snapshots are skipped by default. Automatic ZIP archival and backup pruning are deferred. Check available space and throughput on the intended storage.
+- Hosted Windows checks cover isolated SMB and desktop scenarios. [Two-workstation storage and sign-in checks](docs/backup-acceptance.md) remain open for each deployment.
 
 ## [v0.1.15] - 2026-12-25
 
