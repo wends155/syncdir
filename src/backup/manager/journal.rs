@@ -43,6 +43,7 @@ pub(super) struct Pending {
 }
 
 pub(super) struct History {
+    pub publication: Option<(String, u32)>,
     pub last_check: DateTime<Utc>,
     pub last_snapshot: Option<DateTime<Utc>>,
     pub latest: PathBuf,
@@ -223,6 +224,21 @@ impl Journal {
         Ok(generations)
     }
 
+    pub(super) fn bound_identity(&self, path: &Path) -> Result<Option<String>, String> {
+        let key = destination_key(path.to_str().ok_or("Invalid backup destination")?);
+        let mut stmt = self
+            .connection
+            .prepare("SELECT path,identity FROM destinations")
+            .map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            if destination_key(&row.get::<_, String>(0).map_err(db)?) == key {
+                return row.get(1).map(Some).map_err(db);
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn bind_destination(&mut self, path: &Path, identity: &str) -> Result<(), String> {
         let path = path
             .to_str()
@@ -368,7 +384,7 @@ impl Journal {
         self.connection
             .query_row(
                 "SELECT c.checked_at, c.path, c.warning,
-                original.checked_at
+                original.checked_at, original.operation, publication.publication_intent
              FROM completions c JOIN requests r ON r.id = c.operation
              JOIN generations g ON g.id = r.generation
              LEFT JOIN completions original ON original.seq = (
@@ -376,10 +392,12 @@ impl Journal {
                  JOIN generations g2 ON g2.id = r2.generation
                  WHERE g2.job_id = g.job_id AND c2.path = c.path AND c2.created = 1
                    AND c2.seq <= c.seq ORDER BY c2.seq DESC LIMIT 1)
+             LEFT JOIN requests publication ON publication.id = original.operation
              WHERE r.generation = ?1 ORDER BY c.seq DESC LIMIT 1",
                 [generation],
                 |row| {
                     Ok(History {
+                        publication: row.get::<_, Option<String>>(4)?.zip(row.get(5)?),
                         last_check: read_timestamp(row, 0)?.ok_or(rusqlite::Error::InvalidQuery)?,
                         latest: PathBuf::from(row.get::<_, String>(1)?),
                         warning: row.get(2)?,

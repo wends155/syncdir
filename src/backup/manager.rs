@@ -11,6 +11,7 @@ pub(super) fn pause_at(boundary: &str) {
 }
 
 use self::journal::{Generation, History, Journal, Pending};
+pub(crate) use super::snapshot::availability::{Availability, Revision};
 use super::{Job, Settings, snapshot, validate_runtime, yield_to_sync};
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashMap;
@@ -45,8 +46,8 @@ struct Command {
     reply: SyncSender<Result<(), String>>,
 }
 
-#[derive(Default)]
 struct Status {
+    destination: Revision,
     history: Option<History>,
     next: Option<DateTime<Utc>>,
     activity: String,
@@ -132,6 +133,14 @@ impl Manager {
             status.insert(
                 id.clone(),
                 Status {
+                    destination: Revision {
+                        root: job.destination_dir.clone(),
+                        identity: journal.bound_identity(&job.destination_dir)?,
+                        generation: generation.id.clone(),
+                        job: job.id.clone(),
+                        state: state_dir.clone(),
+                        snapshot: None,
+                    },
                     history: journal.history(&generation.id)?,
                     next: generation.next.map(|slot| slot.utc),
                     activity: if job.enabled {
@@ -269,6 +278,28 @@ impl Handle {
         )
     }
 
+    pub(crate) fn destination(&self, id: &str) -> Option<Revision> {
+        Some(
+            self.status
+                .read()
+                .ok()?
+                .get(&id.to_ascii_lowercase())?
+                .destination
+                .clone(),
+        )
+    }
+
+    pub(crate) fn snapshot(&self, id: &str) -> Option<Revision> {
+        let states = self.status.read().ok()?;
+        let state = states.get(&id.to_ascii_lowercase())?;
+        let history = state.history.as_ref()?;
+        let (operation, intent) = history.publication.as_ref()?;
+        let mut revision = state.destination.clone();
+        revision.snapshot = Some((history.latest.clone(), operation.clone(), *intent));
+        Some(revision)
+    }
+
+    #[cfg(test)]
     /// Returns only a snapshot path verified by a locally recorded check.
     pub(crate) fn latest(&self, id: &str) -> Option<PathBuf> {
         let status = self.status.read().ok()?;
@@ -380,6 +411,13 @@ impl Controller {
                     let result = check_cancelled(&self.handle.cancelled)
                         .and_then(|()| self.journal.bind_destination(&path, &identity))
                         .and_then(|()| self.journal.previous_publication(&job, &path));
+                    if result.is_ok()
+                        && let Ok(mut states) = self.handle.status.write()
+                    {
+                        for state in states.values_mut().filter(|s| s.destination.root == path) {
+                            state.destination.identity = Some(identity.clone());
+                        }
+                    }
                     let _ = reply.send(result);
                 }
                 Ok(WorkerEvent::MarkPublicationIntent {

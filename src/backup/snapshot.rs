@@ -1,5 +1,6 @@
 //! Strict inventory and idempotent, destination-side snapshot publication.
 
+pub(super) mod availability;
 mod manifest;
 pub(in crate::backup) mod paths;
 #[cfg(all(test, windows))]

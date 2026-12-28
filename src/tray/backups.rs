@@ -1,5 +1,14 @@
 //! Backup menu controls. Filesystem access and durable request submission run off the UI thread.
 
+mod folders;
+mod requests;
+#[cfg(test)]
+mod tests;
+
+use self::{
+    folders::{FolderActions, FolderKind},
+    requests::{Feedback, Request},
+};
 use crate::{
     backup::{
         Job,
@@ -8,16 +17,14 @@ use crate::{
     error::SyncError,
 };
 use std::{
-    path::PathBuf,
-    sync::mpsc::{SyncSender, sync_channel},
+    cell::Cell,
+    sync::{
+        Arc,
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
     thread::JoinHandle,
 };
 use tray_icon::menu::{Menu, MenuId, MenuItem, Submenu};
-
-enum Command {
-    Backup(String, bool),
-    Open(PathBuf),
-}
 
 struct Controls {
     job: Job,
@@ -32,8 +39,11 @@ pub(super) struct BackupMenu {
     controls: Vec<Controls>,
     all: MenuItem,
     handle: Handle,
-    commands: Option<SyncSender<Command>>,
+    commands: Option<SyncSender<Request>>,
     thread: Option<JoinHandle<()>>,
+    sequence: Cell<u64>,
+    feedback: Arc<Feedback>,
+    folders: Option<FolderActions>,
 }
 
 impl BackupMenu {
@@ -48,7 +58,7 @@ impl BackupMenu {
             let now = MenuItem::new("Back Up Now", true, None);
             let force = MenuItem::new("Force New Snapshot", true, None);
             let latest = MenuItem::new("Open Latest Backup", false, None);
-            let folder = MenuItem::new("Open Backup Location", true, None);
+            let folder = MenuItem::new("Open Backup Location", false, None);
             let status = MenuItem::new("Checking schedule…", false, None);
             let sub = Submenu::with_items(
                 job.name.replace('&', "&&"),
@@ -68,23 +78,16 @@ impl BackupMenu {
             });
         }
         menu.append(&root).map_err(error)?;
-        let (tx, rx) = sync_channel(32);
+        let folders = FolderActions::start(handle.clone(), controls.len())?;
+        let feedback = Arc::new(Feedback::default());
+        let reports = feedback.clone();
+        let (tx, rx) = sync_channel::<Request>(32);
         let thread = std::thread::Builder::new()
             .name("backup-actions".into())
             .spawn(move || {
                 let worker = manager.handle();
-                for action in rx {
-                    let result = match action {
-                        Command::Backup(id, force) => worker.request(&id, force),
-                        Command::Open(path) => super::open_path(&path).map_err(|e| e.to_string()),
-                    };
-                    if let Err(error) = result {
-                        tracing::error!(%error,"Backup action failed");
-                        super::show_error_dialog(
-                            "Backup action failed",
-                            "Check backup status and View Logs for details.",
-                        );
-                    }
+                for request in rx {
+                    request.submit(&reports, |id, force| worker.request(id, force));
                 }
                 drop(manager);
             })?;
@@ -94,49 +97,78 @@ impl BackupMenu {
             handle,
             commands: Some(tx),
             thread: Some(thread),
+            sequence: Cell::new(0),
+            feedback,
+            folders: Some(folders),
         })
     }
 
     pub(super) fn refresh(&self) {
-        for c in &self.controls {
-            c.status
-                .set_text(self.handle.status(&c.job.id).replace('&', "&&"));
+        let Some(folders) = &self.folders else { return };
+        folders.refresh(&self.handle, &self.controls);
+        for (job, c) in self.controls.iter().enumerate() {
+            let mut status = folders.status(job, &self.handle.status(&c.job.id));
+            if let Some(reason) = self.feedback.rejection(&c.job.id) {
+                status.push_str(&format!(" | Request rejected ({reason})"));
+            }
+            c.status.set_text(status.replace('&', "&&"));
             c.latest
-                .set_enabled(self.handle.latest(&c.job.id).is_some());
+                .set_enabled(folders.available(job, FolderKind::Latest));
+            c.folder
+                .set_enabled(folders.available(job, FolderKind::Location));
         }
     }
 
     pub(super) fn dispatch(&self, id: &MenuId) {
-        let Some(sender) = &self.commands else { return };
-        for c in &self.controls {
-            let action = if id == self.all.id() || id == c.now.id() || id == c.force.id() {
-                Command::Backup(c.job.id.clone(), id == c.force.id())
+        let Some(folders) = &self.folders else { return };
+        if id == self.all.id() {
+            self.request(
+                self.controls.iter().map(|c| c.job.id.clone()).collect(),
+                false,
+            );
+            return;
+        }
+        for (job, c) in self.controls.iter().enumerate() {
+            if id == c.now.id() || id == c.force.id() {
+                self.request(vec![c.job.id.clone()], id == c.force.id());
             } else if id == c.folder.id() {
-                Command::Open(c.job.destination_dir.clone())
+                folders.open(job, FolderKind::Location, &c.job.id);
             } else if id == c.latest.id() {
-                let Some(p) = self.handle.latest(&c.job.id) else {
-                    return;
-                };
-                Command::Open(p)
+                folders.open(job, FolderKind::Latest, &c.job.id);
             } else {
                 continue;
-            };
-            if sender.try_send(action).is_err() {
-                super::show_error_dialog(
-                    "Backup queue busy",
-                    "Some actions could not be queued. Check backup status before retrying.",
-                );
-                break;
             }
+            break;
+        }
+    }
+
+    fn request(&self, jobs: Vec<String>, force: bool) {
+        let Some(sender) = &self.commands else { return };
+        let sequence = self.sequence.get() + 1;
+        self.sequence.set(sequence);
+        let request = Request {
+            sequence,
+            jobs,
+            force,
+        };
+        if let Err(error) = sender.try_send(request) {
+            let (request, reason) = match error {
+                TrySendError::Full(request) => (request, "Backup action queue is full"),
+                TrySendError::Disconnected(request) => (request, "Backup action worker is stopped"),
+            };
+            request.submit(&self.feedback, |_, _| Err(reason.into()));
         }
     }
 
     pub(super) fn stop(&mut self) {
+        self.folders.take();
         self.commands.take();
         self.all.set_enabled(false);
         for c in &self.controls {
             c.now.set_enabled(false);
             c.force.set_enabled(false);
+            c.latest.set_enabled(false);
+            c.folder.set_enabled(false);
             c.status.set_text("Waiting for backup worker to stop…");
         }
     }
@@ -151,6 +183,7 @@ impl BackupMenu {
 
 impl Drop for BackupMenu {
     fn drop(&mut self) {
+        self.folders.take();
         self.commands.take();
         if let Some(t) = self.thread.take()
             && t.join().is_err()

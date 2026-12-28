@@ -25,6 +25,10 @@ pub(crate) fn open_path(path: &Path) -> Result<(), SyncError> {
             path.display()
         )));
     }
+    launch_path(path)
+}
+
+fn launch_path(path: &Path) -> Result<(), SyncError> {
     #[cfg(target_os = "windows")]
     {
         let explorer = crate::config::system_root().join("explorer.exe");

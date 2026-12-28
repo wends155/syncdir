@@ -1250,3 +1250,71 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
         );
     }
 }
+
+#[test]
+fn latest_action_refuses_replaced_or_missing_snapshot_and_remapped_root() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = fixture_job(root.path(), "mill");
+    let manager = Manager::start(
+        vec![spec.clone()],
+        Default::default(),
+        root.path().join("state"),
+    )
+    .unwrap();
+    let handle = manager.handle();
+    assert!(handle.snapshot("mill").is_none());
+    handle.request("mill", false).unwrap();
+    wait_until(|| handle.latest("mill").is_some());
+    let folder = handle.latest("mill").unwrap();
+    let revision = handle.snapshot("mill").unwrap();
+    let destination = handle.destination("mill").unwrap();
+    revision.with_folder(|p| assert_eq!(p, folder)).unwrap();
+    let moved = root.path().join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    assert_eq!(
+        revision.with_folder(|_| panic!("opened missing folder")),
+        Err(super::Availability::Missing)
+    );
+    fs::create_dir(&folder).unwrap();
+    assert!(
+        revision
+            .with_folder(|_| panic!("opened replacement"))
+            .is_err()
+    );
+    fs::remove_dir(&folder).unwrap();
+    fs::rename(&moved, &folder).unwrap();
+    revision.with_folder(|p| assert_eq!(p, folder)).unwrap();
+    fs::rename(&spec.destination_dir, &moved).unwrap();
+    fs::create_dir(&spec.destination_dir).unwrap();
+    assert!(
+        destination
+            .with_folder(|_| panic!("opened remapped root"))
+            .is_err()
+    );
+    assert!(
+        revision
+            .with_folder(|_| panic!("opened remapped revision"))
+            .is_err()
+    );
+    assert_eq!(handle.latest("mill").unwrap(), folder);
+    assert_eq!(fs::read_dir(&spec.destination_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn disconnected_access_denied_and_unknown_errors_remain_distinct() {
+    use super::Availability;
+    for code in [53, 64, 67, 1231, 1232] {
+        assert_eq!(
+            Availability::from(std::io::Error::from_raw_os_error(code)),
+            Availability::Offline
+        );
+    }
+    assert_eq!(
+        Availability::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        Availability::Denied
+    );
+    assert_eq!(
+        Availability::from(std::io::Error::other("unclassified")),
+        Availability::Unknown
+    );
+}
