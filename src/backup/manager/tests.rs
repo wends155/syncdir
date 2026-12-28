@@ -1218,7 +1218,13 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
         offline,
     ];
     let mut db = Journal::open(&state).unwrap();
-    let old = Utc::now() - CalendarDuration::days(2);
+    // Do not cross a real daily boundary while draining a full queue.
+    let now = chrono::Local
+        .with_ymd_and_hms(2026, 12, 28, 12, 0, 0)
+        .unwrap()
+        .to_utc();
+    super::FIXED_TIME.set(Some(now));
+    let old = now - CalendarDuration::days(2);
     let generations = db.configure(&jobs, old).unwrap();
     for _ in 1..REQUEST_CAPACITY {
         db.request(&generations[0].id, false, old).unwrap();
@@ -1284,6 +1290,7 @@ fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
         .map(|r| r.id.clone())
         .collect();
     let manager = Manager::start(jobs.to_vec(), Default::default(), state.clone()).unwrap();
+    super::FIXED_TIME.set(None);
     let handle = manager.handle();
     let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
     let start = Instant::now();

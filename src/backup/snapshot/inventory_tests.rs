@@ -163,6 +163,16 @@ fn manifest_is_deterministic_and_sensitive_to_tree_and_payload_changes() {
     let round_trip: Manifest =
         serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
     round_trip.validate().unwrap();
+    // NTFS can return a sorted listing even when creation order differs.
+    // Feed every permutation through the same summarizer used by scan.
+    let mut shuffled = round_trip.clone();
+    for _ in 0..3 {
+        shuffled.entries.rotate_left(1);
+        shuffled.validate().unwrap();
+        shuffled.entries.swap(0, 1);
+        shuffled.validate().unwrap();
+        shuffled.entries.swap(0, 1);
+    }
     assert_eq!(
         manifest_digest(&original).unwrap(),
         manifest_digest(&round_trip).unwrap()

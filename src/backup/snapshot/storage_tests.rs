@@ -766,3 +766,19 @@ fn combined_mirror_refuses_unreadable_backup_ancestor() {
         },
     );
 }
+
+#[test]
+fn an_old_lock_file_cannot_be_stolen_and_is_reused_after_release() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("root.lock");
+    fs::write(&path, b"owner evidence").unwrap();
+    let owner = lock_destination(root.path()).unwrap();
+    owner
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(lock_destination(root.path()).is_err());
+    drop(owner);
+    let replacement = lock_destination(root.path()).unwrap();
+    drop(replacement);
+    assert_eq!(fs::read(path).unwrap(), b"owner evidence");
+}
