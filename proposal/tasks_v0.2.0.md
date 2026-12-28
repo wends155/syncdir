@@ -11,6 +11,45 @@ The scheduled backup feature shipped in v0.2.0. Of 26 acceptance cases, 13 have 
 - **Optional engineering checks** — M02 and M03 follow existing ABB and GE procedures. They do not block file-level recovery.
 - **Later releases** — ZIP archival and retention are tracked in the [roadmap](proposal_v0.2.0.md#7-phased-release-roadmap).
 
+## Hardening evidence
+
+### H0 baseline
+
+The baseline is [5a20ba7](https://github.com/wends155/syncdir/commit/5a20ba78205154478c16fd5260c2260bfb349f71). Its diff from the release is confined to this proposal folder. The fresh [CI](https://github.com/wends155/syncdir/actions/runs/52259051300), [desktop](https://github.com/wends155/syncdir/actions/runs/52259051251) and [package](https://github.com/wends155/syncdir/actions/runs/52259050699) runs are separate from release evidence. Codex integrates and verifies, GPT-6.3 Astra (extra high) reviews independently, and GPT-6.2 Sol (high) handles test-first changes in separate files. The site owner retains M01–M04 and local performance measurements.
+
+The index below supplements the objective and phase maps. Each row identifies an observable check to inspect in the baseline source. A name identifies where to start reviewing the assertion. The checklist records its limits. The desktop and package checks use the scripts named in the phase map.
+
+| Case | Production behavior | Baseline assertion or fixture | Follow-up |
+| --- | --- | --- | --- |
+| B01 | ApplicationConfig::load | archived_template_and_multiple_destinations_preserve_mirror_settings | H2 |
+| B02 | Settings and Job defaults | all_three_modes_and_shared_roots, documented_jobs_load_in_both_modes | H2 |
+| B03 | Job::validate and decode | reject_ambiguous_incomplete_or_unsafe_jobs | H2 |
+| B04 | Launch and reload | concurrent_first_launch_installs_exactly_one_complete_template, desktop B04/B10 | H2 control |
+| B05 | paths::expand and suffix | path_lengths_and_tokens_use_windows_components_and_utf16_units | H1 |
+| B06 | validate_runtime and Store::open | mapped_share_and_writer_aliases_cannot_cross_backup_roots, journaled_destination_identity_rejects_an_empty_remapped_root | H1, M01 |
+| B07 | Manifest::scan | manifest_is_deterministic_and_sensitive_to_tree_and_payload_changes | H1 control |
+| B08 | walk and source_manifest | locked_files_and_named_streams_fence_publication_until_source_is_readable, source_reduction_warning_includes_the_exact_fifty_percent_boundary | H1 |
+| B09 | Manifest::materialize | source_rescan_and_stage_inventory_reject_mutations_before_publication | H1 |
+| B10 | latest_health and final source scan | full_inventory_deduplication_force_and_healing, same_size_same_timestamp_a_b_a_and_disabled_skip_publish_distinct_revisions | H1 |
+| B11 | lock_destination and claim | loopback_publication, late_collision_selects_next_suffix_only_with_staging_intact | H1, M01 |
+| B12 | recover and commit_final | journal_and_publication_crash_matrix | H1 control |
+| B13 | Store::validate_lock | storage_failures_preserve_evidence_and_restart_at_most_once, lost_destination_lock_after_receipt_fences_rename | H1 control |
+| B14 | Journal::open and initialize | version_one_migrates_without_losing_requests_or_owner, future_or_ambiguous_journal_leaves_evidence_untouched | H1 control |
+| B15 | Calendar resolution | daily_slot_handles_dst_gap_fold_and_timezone_change, weekly_slot_skips_consumed_occurrence_after_backward_clock_step, monthly_clamps_without_drifting_and_never_replays_consumed_days | H2, D03 |
+| B16 | Controller::reconcile | overdue_slots_drive_one_real_snapshot_and_do_not_replay_on_restart, disabled_period_is_not_replayed | H2, M04 |
+| B17 | Controller::accept and BackupMenu::dispatch | queue_capacity_and_force_requests_are_durable, offline_attempts_yield_to_scheduled_manual_and_forced_work | H2 |
+| B18 | Limiter::charge | retry_and_bandwidth_are_bounded_and_monotonic, desktop B12/B21 | H4, D06 |
+| B19 | Manager and Worker shutdown | shutdown_waits_for_blocked_copy_or_rename_and_restarts_once | H1, H3 |
+| B20 | BackupMenu::refresh and Handle::status | desktop B10/B22 covers commands only | H3, D01–D02, M04 |
+| B21 | ApplicationConfig::run | desktop B09/B21 and B12/B21 | H3, P5 |
+| B22 | Tray handoff | desktop B22 and B10/B22 | H3 control |
+| B23 | CLI, startup and rollback | test-windows-shells.ps1, test-windows-startup.ps1 and desktop B23 | H5 |
+| B24 | Payload transfers | snapshot_storage_probe and ConcurrentMirrorDelayMs | H4, D04–D05, site |
+| B25 | Configuration examples | documented_jobs_load_in_both_modes | H4 |
+| B26 | Committed metadata | Test-OfflineRestore and five damaged copies | H5 |
+
+Astra flagged early worker creation before ownership transfer in SyncDaemon startup (P5), destination initialization before remap checks (B06), and latest-folder changes during the final rescan (B10). These require focused regressions even though adjacent scenarios passed. D01–D06 below map the remaining design decisions to the same cases.
+
 ## Objectives
 
 | Objective | Delivered in v0.2.0 | Acceptance cases |
