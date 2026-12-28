@@ -10,6 +10,8 @@
 
 An engineer should be able to recover a complete, dated set of files from Windows Explorer even after the working copy changes. Scheduled backups preserve project revisions independently of real-time synchronization. Once a job has a healthy snapshot, **keep its latest verified copy uncompressed, regardless of age**.
 
+The [task register](tasks_v0.2.0.md#design-differences) identifies differences between design intent and the released code. The [hardening plan](hardening_plan_v0.2.0.md) describes how to verify and resolve them. The tables and examples below remain design references.
+
 ## 1. Requirements and scope
 
 | Area | Agreed behavior |

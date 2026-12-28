@@ -1,6 +1,6 @@
 # syncdir v0.2.0 implementation plan — Scheduled project backups
 
-Historical implementation plan. See the [release decision](next_steps_v0.2.0.md) for outstanding site checks.
+This document preserves the original design targets. The [implementation map](tasks_v0.2.0.md#phase-and-file-reconciliation) records the files that shipped. Consult the [design differences](tasks_v0.2.0.md#design-differences) and [hardening plan](hardening_plan_v0.2.0.md) before changing code. Use the operator guide for supported settings.
 
 **Baseline** — [v0.1.15](https://github.com/wends155/syncdir/tree/5f29a87) plus the [requirements proposal](proposal_v0.2.0.md) at `779f372` and the subsequent single-file configuration decision.
 
@@ -189,49 +189,17 @@ A completed folder may be visible between rename and catalog commit. Never adver
 
 Add the specified regression first. Use seeded fixtures, controlled time and operation barriers. Real sleeps belong only in bounded process-level probes. Check integrity against an independently generated expected inventory. Every failure case must preserve source contents, all prior complete snapshots and unrelated sentinel files.
 
-| ID | Setup and observable pass criteria |
-|---|---|
-| B01 | Parse existing template, archived legacy fixtures, single and multiple destinations and quoted UNC paths. Compare effective sync settings and builders with v0.1.15. |
-| B02 | Parse the combined example, backup-only subset, two jobs and disabled jobs. Verify exact path strings, defaults, table ownership and no automatic file rewrite. |
-| B03 | Reject partial sync, invalid job IDs, unknown backup fields, conflicting schedule selectors, zero active modes, unsupported limits and future policies. Return field-specific errors without dumping TOML. |
-| B04 | Reject invalid reload without worker restart. Missing config creates a template exactly once. Concurrent first-run creation cannot overwrite another writer. |
-| B05 | Property-test templates, Unicode, reserved names, separators, case aliases, bad tokens, maximum lengths, date boundaries and suffix allocation. No expansion escapes its root. |
-| B06 | Exercise mapped drive and UNC equivalence, nested paths, aliases after reconnect, inaccessible ancestors, swapped junctions, hard links and streams. Prove no unsafe write. |
-| B07 | Shuffle enumeration, change timestamps only, rename files and directories, add empty folders, edit bytes at fixed length and time. Verify deterministic manifest round-trip and content sensitivity. |
-| B08 | Missing, locked, changing, empty, truncated and unreadable trees fail safely. Verify warning threshold just below, at and above the boundary. |
-| B09 | Copy nested trees including hidden, zero-byte and large files. Inject extra, missing and corrupt stage entries or mutate the source mid-copy. Only equal inventories publish. |
-| B10 | Verify unchanged skip, disabled skip, forced repeat, same-day changed revision, A→B→A, missing or corrupt latest and unknown accessibility. Check exact snapshot and check counts. |
-| B11 | Two jobs and competing processes target the same name and root. Verify one owner per job, no replacement, no nesting and suffix only after a confirmed collision. |
-| B12 | Terminate before and after journal intent, stage creation, mid-copy, flush, pending sidecar, rename, final verification, committed sidecar and local success. Inject torn sidecars. Restart twice at each boundary. At most one committed revision per request. |
-| B13 | Inject disk full, permission loss, stale lock, lost rename acknowledgment, remapping and reconnection. Assert no stale lock theft, guessed cleanup or double publication. |
-| B14 | Test SQLite migrations, future schema, corruption, identity loss, duplicate slot and conflicting sidecar. Preserve records and surface recovery state. |
-| B15 | Fake daily, weekly, leap year, day 31, DST gap/fold, timezone change and backward clock. Exactly one attempt chain per occurrence. |
-| B16 | Test first enable, long outage, December catch-up, sleep/resume, restart during retry and schedule edits. No historical date fabrication or repeated catch-up. |
-| B17 | Race manual, scheduled, forced and all-job requests. Check queue overflow, fairness, immutable force intent and job isolation when one target is offline. |
-| B18 | Fake clock verifies rate in bytes over elapsed time plus one permitted burst, unlimited mode, cancellation during throttling and mirror progress during contention. |
-| B19 | Block I/O at copy and rename during exit or reload. Verify responsive status, durable retry, no second writer and exactly one restart after quiescence. |
-| B20 | Drive tray actions with mocks. Verify job routing, missing latest, offline diagnostics, distinct last-check and last-copy dates and no interactive prompts at sign-in. |
-| B21 | Hosted backup-only launch creates no mirror artifacts. Combined mode mirrors a changed file while a backup runs. Verify both through real tray handlers and independent file hashes. |
-| B22 | Exercise valid and rejected reload, duplicate process, graceful exit, forced snapshot after an unchanged check, restart and recovery using a disposable profile. |
-| B23 | Keep existing Rust, startup, shell, desktop and extracted-package assertions. Run a backup smoke test on the extracted binary and validate downgrade with a saved sync-only file. |
-| B24 | Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering. |
-| B25 | Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels. |
-| B26 | Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately. |
+[B01–B26](tasks_v0.2.0.md#candidate-checklist) contain the acceptance criteria and evidence together. [Site checks](tasks_v0.2.0.md#site-acceptance) cover work that needs real equipment.
 
 ## 8. Global execution order
 
-Start from a clean verified main and create the feature branch only when implementation is requested. P0 → P1 → P2 → P3 → P4 → P5 → P6. The tests listed identify coverage to write or extend first in each phase. For later integration points use characterization controls now and repeat against the live application in P5 and P6. File tags indicate planned scope. A test tag on a new path includes creating that test file. No files are scheduled for removal.
+The original P0–P6 order below records design intent. The [original file allocation](https://github.com/wends155/syncdir/blob/32d884c7a9bbca813311e40a5f33c96822679feb/proposal/implementation_plan_v0.2.0.md#8-global-execution-order) is retained for comparison.
 
 ### P0 — Baseline and feasibility
 
 **Tests first** — B01, B06, B11, B23, B24.
 
 Record commit, OS, shell, toolchain, registry test exclusion and baseline workflow URLs. Characterize public consumers and run disposable filesystem probes for stable identity, no-replace rename, locks, timestamps, streams and resource use. Define deterministic clock, fault hooks and protected sentinel fixtures. Agree defaults, supported storage capabilities and performance budget before coding.
-
-- [TEST] `tests/backup_baseline.rs`
-- [TEST] `tests/support/backup.rs`
-- [MODIFY] `Cargo.toml`
-- [MODIFY] `Cargo.lock`
 
 **Exit** — Baseline reproducible, unsupported targets explicitly classified and no real profile touched.
 
@@ -241,14 +209,6 @@ Record commit, OS, shell, toolchain, registry test exclusion and baseline workfl
 
 Build typed settings and a pure app loader. Extract shared validation without changing legacy behavior. Exercise combined input via fixtures and validate at the handler boundary. Reject activation of configured jobs with a clear unsupported message until P5 wires the worker.
 
-- [TEST] `tests/backup_config.rs`
-- [TEST] `src/config.rs`
-- [TEST] `src/launch_tests.rs`
-- [NEW] `src/config/application.rs`
-- [MODIFY] `src/config.rs`
-- [MODIFY] `src/main.rs`
-- [MODIFY] `src/daemon.rs`
-
 **Exit** — All three modes parse and legacy controls remain green. Unsupported input fails before writes.
 
 ### P2 — Strict inventory, paths and naming
@@ -256,18 +216,6 @@ Build typed settings and a pure app loader. Extract shared validation without ch
 **Tests first** — B05–B09.
 
 Create validated identities, path graph and template types, strict cancellable inventory, versioned manifest and independently verified staging primitives. Introduce internal directory and clock seams. Exercise in isolated roots only. Defer publication until P3.
-
-- [TEST] `tests/property_tests.rs`
-- [TEST] `src/backup/manifest.rs`
-- [TEST] `src/backup/paths.rs`
-- [TEST] `src/backup/snapshot.rs`
-- [NEW] `src/backup/mod.rs`
-- [NEW] `src/backup/manifest.rs`
-- [NEW] `src/backup/paths.rs`
-- [NEW] `src/backup/naming.rs`
-- [NEW] `src/backup/snapshot.rs`
-- [MODIFY] `src/lib.rs`
-- [MODIFY] `src/error.rs`
 
 **Exit** — No partial inventory can succeed and no test writes outside staging.
 
@@ -277,15 +225,6 @@ Create validated identities, path graph and template types, strict cancellable i
 
 Build local migrations, operation state transitions, lock guards and immutable destination records. Wire duplicate checks, exclusive publication and idempotent reconciliation. Run fault injection in a subprocess using test-only hooks. No release test switch.
 
-- [TEST] `src/backup/catalog.rs`
-- [TEST] `src/backup/recovery.rs`
-- [TEST] `tests/backup_recovery.rs`
-- [NEW] `src/backup/catalog.rs`
-- [NEW] `src/backup/locking.rs`
-- [NEW] `src/backup/recovery.rs`
-- [NEW] `src/backup/publish.rs`
-- [MODIFY] `src/backup/snapshot.rs`
-
 **Exit** — Every failpoint recovers to one verified success or an explicit unresolved operation. Previous and foreign data remain intact.
 
 ### P4 — Scheduler and background execution
@@ -293,18 +232,6 @@ Build local migrations, operation state transitions, lock guards and immutable d
 **Tests first** — B15–B19, B24.
 
 Implement injected civil and monotonic clocks, persisted slot reconciliation, bounded queue, cancellable single worker, backoff and shared limiter. Signal mirror activity at worker boundaries. Benchmark chunking and rate limits. Keep SQLite access serialized and independent of UI work.
-
-- [TEST] `src/backup/scheduler.rs`
-- [TEST] `src/backup/manager.rs`
-- [TEST] `src/backup/bandwidth.rs`
-- [TEST] `benches/backup.rs`
-- [NEW] `src/backup/scheduler.rs`
-- [NEW] `src/backup/manager.rs`
-- [NEW] `src/backup/bandwidth.rs`
-- [MODIFY] `src/backup/mod.rs`
-- [MODIFY] `src/sync/worker.rs`
-- [MODIFY] `src/sync/mod.rs`
-- [MODIFY] `src/daemon.rs`
 
 **Exit** — Prove bounded queue behavior, no lost force request, correct catch-up, aggregate rate control and foreground progress.
 
@@ -314,18 +241,6 @@ Implement injected civil and monotonic clocks, persisted slot reconciliation, bo
 
 Wire the coordinator into startup and reload. Keep the winit loop on the main thread. Pass optional engine handles and typed backup commands to the tray. Connect first-run template, statuses, Explorer actions and shutdown fencing. Test construction errors and partial startup teardown.
 
-- [TEST] `src/launch_tests.rs`
-- [TEST] `src/tray.rs`
-- [TEST] `tests/integration_tests.rs`
-- [TEST] `scripts/test-windows-backups.ps1`
-- [NEW] `src/application.rs`
-- [NEW] `src/tray/backups.rs`
-- [MODIFY] `src/main.rs`
-- [MODIFY] `src/lib.rs`
-- [MODIFY] `src/daemon.rs`
-- [MODIFY] `src/tray.rs`
-- [MODIFY] `.github/workflows/windows-desktop-tests.yml`
-
 **Exit** — Real backup-only and combined desktop runs pass. Invalid reload is nondisruptive. No orphan writer, extra console or stale UI state.
 
 ### P6 — Release evidence and documentation
@@ -333,23 +248,6 @@ Wire the coordinator into startup and reload. Keep the winit loop on the main th
 **Tests first** — B01–B26, M01 and M04 (M02 and M03 optional).
 
 Run full regression and restore drills, package smoke tests and docs validation. Deliver operator guides, examples, compatibility evidence, risk register and downgrade evidence. Run on an exact candidate SHA. Keep publishing a separate decision.
-
-- [TEST] `tests/backup_examples.rs`
-- [TEST] `scripts/test-windows-desktop.ps1`
-- [TEST] `scripts/test-windows-startup.ps1`
-- [TEST] `scripts/test-windows-shells.ps1`
-- [TEST] `scripts/test-windows-backups.ps1`
-- [NEW] `docs/backups.md`
-- [MODIFY] `.github/workflows/windows.yml`
-- [MODIFY] `.github/workflows/package.yml`
-- [MODIFY] `CONTRIBUTING.md`
-- [MODIFY] `README.md`
-- [MODIFY] `TROUBLESHOOTING.md`
-- [MODIFY] `architecture.md`
-- [MODIFY] `spec.md`
-- [MODIFY] `context.md`
-- [MODIFY] `CHANGELOG.md`
-- [MODIFY] `src/lib.rs`
 
 **Exit** — Astra records findings and independent verdict. Codex attaches results, confirms manual gates or marks release blocked and lists outstanding work.
 
@@ -371,7 +269,7 @@ cargo +stable build --locked --release
 ./scripts/test-windows-shells.ps1 -Exe ./target/release/syncdir.exe -EvidenceDir ./evidence/shells
 ```
 
-Run commands separately and fail on nonzero status. Use the ast-grep `sg` for this repository's `sgconfig.yml`. From P4 add `cargo +stable bench --locked --bench backup` with Criterion. Exercise new internal contracts through unit tests within the owning modules. Integration tests use public surfaces or child processes. Do not make internals public for testing.
+Run commands separately and fail on nonzero status. Use the ast-grep `sg` for this repository's `sgconfig.yml`. The proposed Criterion target was never added. Windows CI runs a release storage probe. See D05 in the [task register](tasks_v0.2.0.md#design-differences). Exercise new internal contracts through unit tests within the owning modules. Integration tests use public surfaces or child processes. Do not make internals public for testing.
 
 ### GitHub Actions
 

@@ -1,6 +1,6 @@
 # syncdir v0.2.0 execution checklist
 
-[Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md) · [Remaining work and release decision](next_steps_v0.2.0.md)
+[Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md) · [Hardening plan](hardening_plan_v0.2.0.md)
 
 ## Current status
 
@@ -39,6 +39,17 @@ The [original checklist at 32d884c](https://github.com/wends155/syncdir/blob/32d
 ### Integration follow-up
 
 - [ ] P5 — Confirm that a failure after the first worker starts in combined mode releases its locks and stops the worker. Link an existing teardown test or add a regression if needed.
+
+## Design differences
+
+These six decisions supplement the B cases. They do not count as six failed tests. Close each with a tested fix or a documented decision, rationale, impact and reviewer. Cross-reference shared evidence once.
+
+- [ ] D01 · High · B20 — [Tray refresh](../src/tray/backups.rs) enables Open Latest Backup from the [recorded path](../src/backup/manager.rs). Verify availability off the UI thread and recheck the selected revision before opening.
+- [ ] D02 · Medium · B20 — Retry, blocked and recovery messages lack a distinct offline state. Distinguish confirmed disconnection from access denial and uncertain publication.
+- [ ] D03 · Medium · B15/B16 — The [journal](../src/backup/manager/journal.rs) persists civil time, UTC and offset. Decide whether a named Windows time zone is needed after testing changes of zone and restart.
+- [ ] D04 · Medium · B24 — Request and attempt logs lack consistent scan duration, transferred bytes and queue depth. Define safe counters and validate captured logs.
+- [ ] D05 · Low · B24 — The Windows storage probe replaced the proposed Criterion target. Document which questions it answers and decide whether isolated benchmarks are needed.
+- [ ] D06 · Low · B18/B25 — The limiter permits a 250 ms burst. Document that allowance and verify the operator example against the actual limiter.
 
 ## Candidate checklist
 
@@ -175,6 +186,8 @@ ZIP SHA-256 `c62f6a6149a5e1e33c46fbb0bb597a058c606b32da015376278352e8e8c3f1c2`
 Executable SHA-256 `abc22e1d75076c444e10119e826c5adf648c30b6c68f80a701e9e0eadcae66cc`
 
 ## Evidence register
+
+The final code review build at `3e90cd6` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52216241400), [desktop tests](https://github.com/wends155/syncdir/actions/runs/52216244605) and [package checks](https://github.com/wends155/syncdir/actions/runs/52216247640). Its 100 MB and 1 GB probes took 11.214 s and 19.936 s, compared with 8.189 s and 10.766 s on `04d95ed`. These were different hosted machines. Repeat the comparison on the same hardware before attributing the difference to a code change.
 
 ### Coverage at 04d95ed
 
