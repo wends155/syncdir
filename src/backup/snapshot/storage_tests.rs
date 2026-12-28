@@ -144,14 +144,11 @@ fn latest_access_lost_during_unchanged_check_cannot_report_success() {
     assert!(error.contains("latest access denied"), "{error}");
     assert!(!destination.join(".syncdir/pending/project/check").exists());
     assert_eq!(fs::read(&record).unwrap(), baseline);
-    let mut checks = 0;
     for operation in ["check", "next-check"] {
         let (path, created, warning) = run(&spec, "owner", operation, false).unwrap();
         assert_eq!(path, latest);
         assert!(!created && warning.is_empty());
-        checks += 1;
     }
-    assert_eq!(checks, 2);
     assert_eq!(read_dir_paths(record.parent().unwrap()).unwrap(), [record]);
     assert_eq!(fs::read(latest.join("project.bin")).unwrap(), b"original");
     assert!(!latest.with_file_name("Project_02").exists());
@@ -682,4 +679,61 @@ fn protocol_and_group_metadata_failures_fence_unproven_ownership() {
             assert!(!metadata.join("manifests/project/interrupted.json").exists());
         }
     }
+}
+
+#[test]
+fn replacement_stage_is_never_moved() {
+    let (root, source, destination) = fixture();
+    fs::write(source.join("x"), b"safe").unwrap();
+    let spec = spec(&source, &destination);
+    let baseline = run(&spec, "owner", "first", false).unwrap().0;
+    let staging = destination.join(".syncdir/staging/swap");
+    let operation = staging.clone();
+    let saved = root.path().join("saved");
+    let parked = saved.clone();
+    let result = with_hook(
+        move |event| {
+            if matches!(event, Event::Publish(_)) {
+                let path = fs::read_dir(&operation)?.next().unwrap()?.path();
+                fs::rename(&path, &parked)?;
+                fs::create_dir(&path)?;
+                fs::write(path.join("foreign"), b"foreign")?;
+            }
+            Ok(())
+        },
+        || run(&spec, "owner", "swap", true),
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(saved.join("x")).unwrap(), b"safe");
+    let foreign = fs::read_dir(&staging)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(foreign.join("foreign")).unwrap(), b"foreign");
+    assert!(!baseline.with_file_name("Project_02").exists());
+}
+
+#[test]
+fn changed_latest_payload_during_final_source_scan_is_not_unchanged() {
+    let (_root, source, destination) = fixture();
+    fs::write(source.join("x"), b"safe").unwrap();
+    let spec = spec(&source, &destination);
+    let latest = run(&spec, "owner", "baseline", false).unwrap().0;
+    let input = source.clone();
+    let mut scans = 0;
+    let result = with_hook(
+        move |event| {
+            if matches!(event,Event::InventoryDirectory(path) if path == input) {
+                scans += 1;
+                if scans == 2 {
+                    fs::write(latest.join("x"), b"edit")?;
+                }
+            }
+            Ok(())
+        },
+        || run(&spec, "owner", "check", false),
+    );
+    assert!(result.is_err(), "{result:?}");
 }

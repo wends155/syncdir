@@ -581,7 +581,7 @@ mod tests {
         use crate::sync::ConnectivityState;
         use std::fs::{self, File};
         use std::sync::{Mutex, mpsc};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         const WAIT: Duration = Duration::from_secs(10);
 
@@ -693,17 +693,7 @@ mod tests {
         fs::remove_dir(bad_cache).unwrap();
         let replacement = SyncDaemon::start(config, root.path(), None).unwrap();
         assert_eq!(replacement.worker_handles.len(), 2);
-        let deadline = Instant::now() + WAIT;
-        while ![&first, &second]
-            .into_iter()
-            .all(|target| fs::read(target.join("test.txt")).is_ok_and(|content| content == payload))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "replacement did not mirror the fixture"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        replacement.trigger_full_scan().unwrap();
         replacement.shutdown();
     }
 

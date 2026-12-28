@@ -1181,18 +1181,15 @@ fn run(
                 if !source.matches(&source_manifest(spec.source, cancel, throttle)?) {
                     return Err("source changed while checking for an unchanged snapshot".into());
                 }
+                // The latest directory can retain its identity while files inside
+                // it change during the final source scan.
+                if !latest_health(&store, latest, cancel, throttle)? {
+                    return Err("latest snapshot changed during unchanged check".into());
+                }
                 store.validate_lock()?;
                 let path = store
                     .destination
                     .join(paths::published_relative(&latest.final_path)?);
-                let pins = paths::ancestors(&path).map_err(|error| {
-                    context("reopen latest snapshot after unchanged check", error)
-                })?;
-                if pins.last().map(|pin| &pin.identity) != Some(&latest.directory_id) {
-                    return Err(
-                        "uncertain: latest snapshot identity changed during unchanged check".into(),
-                    );
-                }
                 tracing::info!(job_id = %spec.job_id, operation_id = %request.operation, "Backup verified unchanged");
                 return Ok((path, false, String::new()));
             }
@@ -1327,6 +1324,11 @@ fn run(
             .parent()
             .ok_or("blocked: final folder has no parent")?;
         store.validate_publication_parent(parent, &group_pins)?;
+        // Receipt writes can block. Refuse a substituted staging directory
+        // before the path-based rename, then verify the identity again at commit.
+        if inspect_stage(&store, &record)?.is_none() {
+            return Err("uncertain: staged snapshot disappeared before rename".into());
+        }
         #[cfg(not(test))]
         let publication = paths::rename_exclusive(&staging, &final_path);
         #[cfg(test)]
