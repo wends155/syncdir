@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pause combined mirrors when protected shares cannot be verified. Preserve Unicode escapes in quoted legacy mirror keys.
 - Join workers on partial startup failure and check combined mirror targets after drive remapping.
 - Recheck staging and parent identities before rename and verify the latest payload again before reporting an unchanged backup.
 - Preserve legacy Windows path separators, reject misspelled backup tables and report invalid fields without echoing supplied settings.
