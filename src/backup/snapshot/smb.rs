@@ -50,7 +50,12 @@ fn loopback_publication() {
         paths::rename_exclusive(&from, &to).unwrap_err();
         assert_eq!(fs::read(from.join("file")).unwrap(), b"staged");
         assert_eq!(fs::read(to.join("file")).unwrap(), b"foreign");
-        for path in [guard.clone(), guard.join("child"), control.join("Backing")] {
+        for path in [
+            guard.clone(),
+            guard.join("child"),
+            control.join("Backing"),
+            control.clone(),
+        ] {
             assert!(
                 super::super::overlaps(&destination, &path, &crate::net::Win32NetworkResolver),
                 "missed alias {}",

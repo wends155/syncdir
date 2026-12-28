@@ -268,6 +268,99 @@ fn journal_restarts_unfinished_operations_and_parks_changed_jobs() {
 }
 
 #[test]
+fn version_one_migrates_without_losing_requests_or_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut journal = Journal::open(root.path()).unwrap();
+    let owner = journal.owner.clone();
+    let generation = journal.configure(&[job("mill")], now).unwrap().remove(0);
+    let operation = journal.request(&generation.id, true, now).unwrap();
+    let old_attempt = journal.begin_attempt(&operation, now).unwrap();
+    drop(journal);
+    let path = root.path().join("backup_state.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE requests DROP COLUMN publication_intent; PRAGMA user_version = 1",
+    )
+    .unwrap();
+    drop(db);
+
+    let journal = Journal::open(root.path()).unwrap();
+    assert_eq!(journal.owner, owner);
+    let pending = journal.pending().unwrap().remove(0);
+    assert_eq!(pending.id, operation);
+    assert!(pending.force);
+    assert_eq!(pending.publication_intent, None);
+    assert!(
+        journal
+            .mark_publication_intent(&operation, &old_attempt, 1)
+            .is_err()
+    );
+    let attempt = journal.begin_attempt(&operation, now).unwrap();
+    assert!(
+        journal
+            .mark_publication_intent(&operation, &attempt, 0)
+            .is_err()
+    );
+    journal
+        .mark_publication_intent(&operation, &attempt, 2)
+        .unwrap();
+    assert!(
+        journal
+            .mark_publication_intent(&operation, &attempt, 1)
+            .is_err()
+    );
+    drop(journal);
+    let journal = Journal::open(root.path()).unwrap();
+    assert_eq!(journal.pending().unwrap()[0].publication_intent, Some(2));
+    let db = rusqlite::Connection::open(path).unwrap();
+    let version: i32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn parked_publication_still_fences_only_its_destination_after_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut journal = Journal::open(root.path()).unwrap();
+    let mut spec = job("mill");
+    journal
+        .bind_destination(&spec.destination_dir, "server-a")
+        .unwrap();
+    let generation = journal
+        .configure(std::slice::from_ref(&spec), now)
+        .unwrap()
+        .remove(0);
+    let operation = journal.request(&generation.id, true, now).unwrap();
+    let attempt = journal.begin_attempt(&operation, now).unwrap();
+    journal
+        .mark_publication_intent(&operation, &attempt, 1)
+        .unwrap();
+    journal.interrupt(&operation, &attempt, now).unwrap();
+    spec.schedule.time = "03:30".into();
+    spec.enabled = false;
+    journal.configure(std::slice::from_ref(&spec), now).unwrap();
+    spec.enabled = true;
+    journal.configure(std::slice::from_ref(&spec), now).unwrap();
+    assert!(journal.pending().unwrap().is_empty());
+    assert_eq!(journal.parked(&spec.id).unwrap(), 1);
+    drop(journal);
+
+    let mut journal = Journal::open(root.path()).unwrap();
+    let error = journal
+        .bind_destination(&spec.destination_dir, "server-a")
+        .unwrap_err();
+    assert!(error.starts_with("uncertain:"), "{error}");
+    let alias = Path::new("destination-alias");
+    assert!(journal.bind_destination(alias, "server-a").is_err());
+    journal
+        .bind_destination(Path::new("separate-destination"), "server-b")
+        .unwrap();
+}
+
+#[test]
 fn queue_capacity_and_force_requests_are_durable() {
     let root = tempfile::tempdir().unwrap();
     let mut journal = Journal::open(root.path()).unwrap();
@@ -766,7 +859,7 @@ fn journal_and_publication_crash_matrix() {
         panic!("did not terminate at the selected boundary");
     }
 
-    for boundary in [
+    let boundaries = [
         "before-request",
         "request",
         "stage",
@@ -778,7 +871,12 @@ fn journal_and_publication_crash_matrix() {
         "verified",
         "committed",
         "complete",
-    ] {
+    ];
+    for (boundary, lost_receipts) in boundaries
+        .into_iter()
+        .map(|boundary| (boundary, false))
+        .chain([("rename", true)])
+    {
         let root = tempfile::tempdir().unwrap();
         let spec = project(root.path());
         let state = root.path().join("state");
@@ -794,12 +892,46 @@ fn journal_and_publication_crash_matrix() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(71), "{boundary}");
-        for _ in 0..2 {
+        let operation = if lost_receipts {
+            let request = Journal::open(&state).unwrap().pending().unwrap().remove(0);
+            assert_eq!(request.publication_intent, Some(1));
+            let operation = request.id;
+            fs::remove_dir_all(state.join("backup-intents/crash").join(&operation)).unwrap();
+            fs::remove_dir_all(
+                spec.destination_dir
+                    .join(".syncdir/pending/crash")
+                    .join(&operation),
+            )
+            .unwrap();
+            Some(operation)
+        } else {
+            None
+        };
+        for restart in 1..=2 {
             let manager =
                 super::Manager::start(vec![spec.clone()], Default::default(), state.clone())
                     .unwrap();
             let handle = manager.handle();
-            if boundary != "before-request" {
+            if let Some(operation) = &operation {
+                let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+                wait_until(|| {
+                    assert!(
+                        handle.latest("crash").is_none(),
+                        "recovery reported false success after losing both receipts"
+                    );
+                    let failed: i64 = db.query_row(
+                        "SELECT count(*) FROM attempts WHERE operation = ?1 AND error LIKE 'uncertain:%'",
+                        [operation],
+                        |row| row.get(0),
+                    ).unwrap();
+                    failed == restart && handle.status("crash").starts_with("Recovery required")
+                });
+                assert!(handle.latest("crash").is_none());
+                assert_eq!(
+                    fs::read(spec.destination_dir.join("input/project")).unwrap(),
+                    vec![42; 400_000]
+                );
+            } else if boundary != "before-request" {
                 let start = Instant::now();
                 while handle.latest("crash").is_none() {
                     assert!(
@@ -813,7 +945,26 @@ fn journal_and_publication_crash_matrix() {
                 assert_eq!(fs::read(path.join("project")).unwrap(), vec![42u8; 400_000]);
             }
             drop(manager);
-            assert!(Journal::open(&state).unwrap().pending().unwrap().is_empty());
+            let pending = Journal::open(&state).unwrap().pending().unwrap();
+            if let Some(operation) = &operation {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(&pending[0].id, operation);
+                assert!(
+                    pending[0]
+                        .error
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("uncertain:")
+                );
+                let db = rusqlite::Connection::open(state.join("backup_state.db")).unwrap();
+                db.execute(
+                    "UPDATE requests SET retry_at = 0 WHERE id = ?1",
+                    [operation],
+                )
+                .unwrap();
+            } else {
+                assert!(pending.is_empty());
+            }
             assert_eq!(
                 fs::read(spec.destination_dir.join("foreign")).unwrap(),
                 b"preserve"

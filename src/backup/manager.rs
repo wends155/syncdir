@@ -72,6 +72,12 @@ enum WorkerEvent {
         identity: String,
         reply: SyncSender<Result<(), String>>,
     },
+    MarkPublicationIntent {
+        operation: String,
+        attempt: String,
+        intent: u32,
+        reply: SyncSender<Result<(), String>>,
+    },
     Finished(Box<Finished>),
 }
 
@@ -374,6 +380,18 @@ impl Controller {
                         .and_then(|()| self.journal.bind_destination(&path, &identity));
                     let _ = reply.send(result);
                 }
+                Ok(WorkerEvent::MarkPublicationIntent {
+                    operation,
+                    attempt,
+                    intent,
+                    reply,
+                }) => {
+                    let result = check_cancelled(&self.handle.cancelled).and_then(|()| {
+                        self.journal
+                            .mark_publication_intent(&operation, &attempt, intent)
+                    });
+                    let _ = reply.send(result);
+                }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     return Err("Backup worker stopped unexpectedly".into());
@@ -541,10 +559,11 @@ impl Controller {
     }
 
     fn root_waiting(&self, request: &Pending, entry: &ActiveJob) -> bool {
-        request
-            .error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("uncertain:"))
+        (request.publication_intent.is_some()
+            || request
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("uncertain:")))
             && self.jobs.get(&request.job_id).is_some_and(|other| {
                 let left = &other.job.destination_dir;
                 let right = &entry.job.destination_dir;
@@ -641,11 +660,12 @@ impl Controller {
             }
             Err(error) => {
                 // A failed reconciliation cannot clear the destination fence established by an uncertain rename.
-                let error = if work
-                    .request
-                    .error
-                    .as_deref()
-                    .is_some_and(|previous| previous.starts_with("uncertain:"))
+                let error = if (work.request.publication_intent.is_some()
+                    || work
+                        .request
+                        .error
+                        .as_deref()
+                        .is_some_and(|previous| previous.starts_with("uncertain:")))
                     && !error.starts_with("uncertain:")
                 {
                     format!("uncertain: {error}")
@@ -703,6 +723,20 @@ fn run_snapshot(
         .recv()
         .map_err(|_| "Backup controller is stopped".to_owned())??;
     check_cancelled(cancelled)?;
+    let mark_intent = |intent| {
+        let (reply, marked) = mpsc::sync_channel(1);
+        events
+            .send(WorkerEvent::MarkPublicationIntent {
+                operation: work.request.id.clone(),
+                attempt: work.attempt.clone(),
+                intent,
+                reply,
+            })
+            .map_err(|_| "Backup controller is stopped".to_owned())?;
+        marked
+            .recv()
+            .map_err(|_| "Backup controller is stopped".to_owned())?
+    };
     let mut throttle = |transferred| {
         check_cancelled(cancelled)?;
         yield_to_sync();
@@ -725,6 +759,8 @@ fn run_snapshot(
         &work.job,
         state,
         work.previous_publication.as_deref(),
+        work.request.publication_intent,
+        &mark_intent,
         owner,
         &work.request.id,
         &work.attempt,

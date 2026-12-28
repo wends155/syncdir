@@ -73,6 +73,8 @@ pub(super) fn execute(
     job: &Job,
     state: &Path,
     previous_publication: Option<&str>,
+    journaled_intent: Option<u32>,
+    mark_intent: &dyn Fn(u32) -> Result<(), String>,
     owner: &str,
     operation: &str,
     attempt: &str,
@@ -94,6 +96,8 @@ pub(super) fn execute(
             attempt,
             destination_id: Some(destination_id),
             previous_publication,
+            journaled_intent,
+            mark_intent,
             force,
         },
         cancel,
@@ -120,6 +124,8 @@ fn execute_snapshot(
             attempt: &attempt,
             destination_id: None,
             previous_publication: None,
+            journaled_intent: None,
+            mark_intent: &|_| Ok(()),
             force,
         },
         cancel,
@@ -134,6 +140,8 @@ struct Request<'a> {
     attempt: &'a str,
     destination_id: Option<&'a str>,
     previous_publication: Option<&'a str>,
+    journaled_intent: Option<u32>,
+    mark_intent: &'a dyn Fn(u32) -> Result<(), String>,
     force: bool,
 }
 
@@ -1038,6 +1046,16 @@ fn run(
         return Err("blocked: source and destination have overlapping directory identities".into());
     }
     let local = LocalIntents::open(spec, &request, destination_id)?;
+    // The journal survives loss of both receipt directories. Never infer
+    // that an earlier rename was safe to repeat from missing files alone.
+    if let Some(number) = request.journaled_intent
+        && local
+            .latest
+            .as_ref()
+            .is_none_or(|intent| intent.intent < number)
+    {
+        return Err("uncertain: journaled publication is missing its local receipt".into());
+    }
     // Check before bootstrapping destination state. A wiped metadata tree must
     // not be recreated if this operation already authorized a folder rename.
     local.verify_destination(spec.destination)?;
@@ -1236,6 +1254,7 @@ fn run(
         #[cfg(test)]
         crash_at("pending");
         local.persist(&record)?;
+        (request.mark_intent)(record.intent)?;
         #[cfg(test)]
         crash_at("receipt");
         check_cancel(cancel).map_err(|error| error.to_string())?;

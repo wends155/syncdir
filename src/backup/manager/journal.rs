@@ -6,12 +6,15 @@ use super::calendar::{Calendar, Slot};
 use super::{Outcome, REQUEST_CAPACITY, new_id};
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, params};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const APPLICATION_ID: i32 = 0x5344424b;
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
+const ADD_PUBLICATION_INTENT: &str = "ALTER TABLE requests ADD COLUMN publication_intent INTEGER
+     CHECK(publication_intent BETWEEN 1 AND 4294967295)";
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -36,6 +39,7 @@ pub(super) struct Pending {
     pub retry_at: Option<DateTime<Utc>>,
     pub failures: u32,
     pub error: Option<String>,
+    pub publication_intent: Option<u32>,
 }
 
 pub(super) struct History {
@@ -111,7 +115,7 @@ impl Journal {
             .map_err(db)?;
         if !database_exists && version == 0 && application_id == 0 && tables == 0 {
             initialize(&mut connection)?;
-        } else if version != VERSION || application_id != APPLICATION_ID {
+        } else if !matches!(version, 1 | VERSION) || application_id != APPLICATION_ID {
             return Err("Backup journal has an unsupported format".into());
         }
         let check: String = connection
@@ -131,6 +135,13 @@ impl Journal {
             .ok_or("Backup journal workstation identity is missing or ambiguous")?;
         uuid::Uuid::parse_str(&owner)
             .map_err(|_| "Invalid backup journal workstation identity".to_owned())?;
+        if version == 1 {
+            let tx = connection.transaction().map_err(db)?;
+            tx.execute_batch(ADD_PUBLICATION_INTENT).map_err(db)?;
+            tx.pragma_update(None, "user_version", VERSION)
+                .map_err(db)?;
+            tx.commit().map_err(db)?;
+        }
         connection
             .execute(
                 "UPDATE attempts SET finished = ?1 WHERE finished IS NULL",
@@ -209,6 +220,12 @@ impl Journal {
             .ok_or_else(|| "Invalid backup destination path encoding".to_owned())?;
         let key = destination_key(path);
         let tx = self.connection.transaction().map_err(db)?;
+        let parked_destinations = parked_publication_destinations(&tx)?;
+        let parked_error =
+            "uncertain: Backup destination has an unresolved publication from previous settings";
+        if parked_destinations.contains(&key) {
+            return Err(parked_error.into());
+        }
         let mut known = false;
         {
             let mut statement = tx
@@ -217,8 +234,12 @@ impl Journal {
             let mut bindings = statement.query([]).map_err(db)?;
             while let Some(row) = bindings.next().map_err(db)? {
                 let recorded_path: String = row.get(0).map_err(db)?;
-                if destination_key(&recorded_path) == key {
-                    let recorded_identity: String = row.get(1).map_err(db)?;
+                let recorded_key = destination_key(&recorded_path);
+                let recorded_identity: String = row.get(1).map_err(db)?;
+                if recorded_identity == identity && parked_destinations.contains(&recorded_key) {
+                    return Err(parked_error.into());
+                }
+                if recorded_key == key {
                     if recorded_identity != identity {
                         return Err(
                             "blocked: Backup destination identity changed and requires recovery"
@@ -299,7 +320,7 @@ impl Journal {
         let mut query = self.connection.prepare(
             "SELECT r.id, g.job_id, r.force, s.due_civil, s.due_utc, s.due_offset, r.retry_at,
                     (SELECT count(*) FROM attempts a WHERE a.operation = r.id AND a.error IS NOT NULL),
-                    r.error
+                    r.error, r.publication_intent
              FROM requests r JOIN generations g ON r.generation = g.id
              LEFT JOIN completions c ON c.operation = r.id LEFT JOIN slots s ON s.operation = r.id
              WHERE g.active = 1 AND c.operation IS NULL ORDER BY r.seq",
@@ -314,6 +335,7 @@ impl Journal {
                     retry_at: read_timestamp(row, 6)?,
                     failures: row.get(7)?,
                     error: row.get(8)?,
+                    publication_intent: row.get(9)?,
                 })
             })
             .map_err(db)?
@@ -399,6 +421,24 @@ impl Journal {
         Ok(attempt)
     }
 
+    pub(super) fn mark_publication_intent(
+        &self,
+        operation: &str,
+        attempt: &str,
+        intent: u32,
+    ) -> Result<(), String> {
+        let changed = self.connection.execute(
+            "UPDATE requests SET publication_intent = ?3 WHERE id = ?1
+             AND (publication_intent IS NULL OR publication_intent <= ?3)
+             AND EXISTS (SELECT 1 FROM attempts WHERE id = ?2 AND operation = ?1 AND finished IS NULL)",
+            params![operation, attempt, intent],
+        ).map_err(db)?;
+        if changed != 1 {
+            return Err("Backup journal could not authorize the publication intent".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn interrupt(
         &mut self,
         operation: &str,
@@ -453,6 +493,25 @@ impl Journal {
     }
 }
 
+fn parked_publication_destinations(connection: &Connection) -> Result<HashSet<String>, String> {
+    let mut query = connection
+        .prepare(
+            "SELECT DISTINCT json_extract(g.configuration, '$[1]')
+         FROM requests r JOIN generations g ON g.id = r.generation
+         LEFT JOIN completions c ON c.operation = r.id
+         WHERE g.active = 0 AND c.operation IS NULL
+         AND (r.publication_intent IS NOT NULL OR r.error LIKE 'uncertain:%')",
+        )
+        .map_err(db)?;
+    let destinations = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db)?;
+    destinations
+        .map(|path| path.map(|path| destination_key(&path)))
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)
+}
+
 fn initialize(connection: &mut Connection) -> Result<(), String> {
     let tx = connection.transaction().map_err(db)?;
     tx.execute_batch(
@@ -485,6 +544,7 @@ fn initialize(connection: &mut Connection) -> Result<(), String> {
              warning TEXT NOT NULL
          );",
     ).map_err(db)?;
+    tx.execute_batch(ADD_PUBLICATION_INTENT).map_err(db)?;
     tx.execute("INSERT INTO workstation(id) VALUES (?1)", [new_id()])
         .map_err(db)?;
     tx.pragma_update(None, "user_version", VERSION)

@@ -454,3 +454,9 @@ flowchart TD
 ```
 
 Each request has an immutable operation ID. Attempts receive distinct staging paths. A server-side file lock serializes publication to the destination root. Prepared records bridge the gap between a directory rename and a committed manifest. SQLite and SMB do not share a transaction. Reconciliation must establish ownership and identity before treating an existing folder as a completed request. Ambiguity must preserve existing data.
+
+The backup journal is separate from the mirror cache. Its schema v2 adds a nullable publication intent number to each request. On first use the controller upgrades a valid v1 journal transactionally after verifying workstation ownership. Existing requests keep their receipts and start with an unknown intent number. The destination manifest format remains v1.
+
+For each new publication, the worker persists the destination and local receipts, waits for the controller to record the intent against its active attempt and checks cancellation and the destination lock before renaming. Losing both receipts after that point leaves a journal marker. A restart must report uncertain recovery instead of issuing a second rename. Loss of the journal and all independent evidence requires external recovery.
+
+An unchanged decision also depends on the previous publication for the same job and destination. Its committed record must match the local receipt and the most recent visible revision. A missing record blocks publication before bootstrapping new destination metadata. A damaged payload with intact records can instead trigger a fresh verified revision.

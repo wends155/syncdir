@@ -184,6 +184,21 @@ Use the [remaining work plan](next_steps_v0.2.0.md) to close the gaps. Covered m
 | B25 | Partial | Operator guide loader, links and diagrams. Recheck new examples and tray wording. |
 | B26 | Covered | Independent suffixed restore and five damaged-copy rejections in desktop workflow. |
 
+### Follow-up verification
+
+The export policy and earlier evidence register are in `bd9bfe4`. The first hardening pass in `a357cb4` and Windows automation in `9386f7e` passed [CI](https://github.com/wends155/syncdir/actions/runs/52187341825), [desktop](https://github.com/wends155/syncdir/actions/runs/52187344835) and [packaging](https://github.com/wends155/syncdir/actions/runs/52187347816). These are intermediate results. Repeat on any newer revision.
+
+| Cases | Additional evidence on 9386f7e |
+| --- | --- |
+| B01–B04 | Archived v0.1.15 template comparison, multiple targets, revised export examples and eight concurrent startup attempts. |
+| B05–B10 | UTF-16 limits, source junction swap, hard links, locked files and streams, inventory mutations, warning thresholds, identical timestamps and A→B→A. |
+| B11–B14 | Disk-full and access-denied injection, lock loss, stale receipts, no-replace collision, damaged journal and ambiguous identity. Loopback SMB lost access during writing, before rename and after rename. Each operation recovered twice with one committed revision. |
+| B15–B19 | Weekly rollback, offline fairness, blocked shutdown and throttling checks. The 16 Mbps loopback fixture verified mirror content in 1,032 ms. |
+| B20–B23 | Live tray, reload, downgrade and extracted package checks. Actual sign-in remains open. |
+| B24–B26 | 100 MB in 8.493 s and 1 GB in 12.001 s. Independent restore rejected five damaged copies. |
+
+The next candidate adds the schema v2 migration, loss of both receipts, parked-job protection and an overlap case above the exported share. Record final workflow results separately. Use the [site acceptance record](../docs/backup-acceptance.md) for mandatory M01 and M04. M02 and M03 remain optional.
+
 ### Candidate checklist
 
 Record the SHA, result and evidence link for every case. Mark blocked cases explicitly.

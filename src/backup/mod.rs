@@ -89,8 +89,79 @@ fn absolute(path: &Path) -> bool {
         && !raw.get(2..).unwrap_or_default().contains(':')
 }
 
+// A UNC ancestor walk ends at the share root. An exported subfolder can
+// therefore hide a protected local parent. Query only this computer and
+// verify the export identity before equating a remote name with a local path.
+#[cfg(windows)]
+fn local_share_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    #[repr(C)]
+    struct ShareInfo {
+        name: *const u16,
+        kind: u32,
+        remark: *const u16,
+        permissions: u32,
+        max_uses: u32,
+        current_uses: u32,
+        path: *const u16,
+        password: *const u16,
+    }
+    #[link(name = "Netapi32")]
+    unsafe extern "system" {
+        fn NetShareGetInfo(
+            server: *const u16,
+            name: *const u16,
+            level: u32,
+            info: *mut *mut ShareInfo,
+        ) -> u32;
+        fn NetApiBufferFree(info: *mut std::ffi::c_void) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn lstrlenW(value: *const u16) -> i32;
+    }
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    let Prefix::UNC(server, share) = prefix.kind() else {
+        return None;
+    };
+    let name: Vec<_> = share.encode_wide().chain(Some(0)).collect();
+    let mut info = std::ptr::null_mut();
+    // SAFETY: null server selects the local machine, name is terminated,
+    // and level 2 returns a system-allocated SHARE_INFO_2 on success.
+    if unsafe { NetShareGetInfo(std::ptr::null(), name.as_ptr(), 2, &mut info) } != 0
+        || info.is_null()
+    {
+        return None;
+    }
+    // SAFETY: copy the UTF-16 path from the live level-2 buffer, then free
+    // that buffer exactly once. No references to it escape this block.
+    let backing = unsafe {
+        let raw = (*info).path;
+        let length = if raw.is_null() { 0 } else { lstrlenW(raw) };
+        let value = (length > 0)
+            .then(|| String::from_utf16_lossy(std::slice::from_raw_parts(raw, length as usize)));
+        NetApiBufferFree(info.cast());
+        PathBuf::from(value?)
+    };
+    let root = path.ancestors().last()?;
+    if !server.eq_ignore_ascii_case("localhost") && server != "127.0.0.1" {
+        let local = snapshot::paths::directory(&backing).ok()?;
+        if snapshot::paths::directory(root).ok()?.identity != local.identity {
+            return None;
+        }
+    }
+    Some(backing.join(path.strip_prefix(root).ok()?))
+}
+
 fn aliases(path: &Path, resolver: &dyn NetworkResolver) -> Vec<PathBuf> {
     let mut result = vec![path.to_owned(), resolver.try_resolve_unc_path(path)];
+    #[cfg(windows)]
+    if let Some(backing) = local_share_path(&result[1]) {
+        result.push(backing);
+    }
     for ancestor in path.ancestors() {
         if let Ok(canonical) = ancestor.canonicalize() {
             if let Ok(suffix) = path.strip_prefix(ancestor) {

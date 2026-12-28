@@ -89,3 +89,9 @@ retry_interval_seconds = 10
 Two source scans and independent destination reads detect many concurrent edits. They cannot guarantee a consistent application database. A project may require a vendor export or dependencies outside the folder. Avoid saving or building during the copy. Do not rely on preservation of ACLs, alternate streams, link relationships or other NTFS-specific attributes. Unsupported or locked files can prevent publication. Protect writable shares with independent NAS snapshots or offline copies.
 
 For interrupted operations and downgrade guidance, see [Troubleshooting](../TROUBLESHOOTING.md#scheduled-backups).
+
+## Upgrading a development build
+
+Exit the previous build and save the config and complete local state together before upgrading. This candidate upgrades an existing v1 backup journal to v2. Older backup previews cannot read that journal. Keep the upgraded state intact. For a return to the official v0.1.15 mirror, follow the [downgrade procedure](../TROUBLESHOOTING.md#scheduled-backups).
+
+Use a single consistent spelling for each destination. Keep local working directories outside the backing folders of network shares used by syncdir. Windows can expose the same storage under different server aliases or mapped drives. Some devices hide parent paths or report different identities. Verify path isolation and storage behavior with the [site acceptance record](backup-acceptance.md) before deployment.
