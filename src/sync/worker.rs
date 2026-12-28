@@ -540,6 +540,13 @@ impl VerificationSchedule {
 pub fn start_sync_worker<E: SyncEngine + 'static>(
     context: SyncWorkerContext<E>,
 ) -> Result<std::thread::JoinHandle<()>, SyncError> {
+    start_guarded_worker(context, Vec::new())
+}
+
+pub(crate) fn start_guarded_worker<E: SyncEngine + 'static>(
+    context: SyncWorkerContext<E>,
+    _protected: Vec<PathBuf>,
+) -> Result<std::thread::JoinHandle<()>, SyncError> {
     let SyncWorkerContext {
         target_index,
         config,
@@ -1458,6 +1465,32 @@ mod tests {
             engine.full_scans_count() > base_scans,
             "Queue overflow must trigger an additional catchup full scan after queue drains"
         );
+    }
+
+    #[test]
+    fn remapped_mirror_cannot_scan_or_prune_a_protected_root() {
+        for nested in [false, true] {
+            let root = tempdir().unwrap();
+            let source = root.path().join("source");
+            let mirror = root.path().join("mirror");
+            let backups = root.path().join("store").join("history");
+            for path in [&source, &mirror, &backups] {
+                fs::create_dir_all(path).unwrap();
+            }
+            let config = Config::builder(source).dest_dir(mirror.clone()).build();
+            let resolver = std::sync::Arc::new(crate::net::MockNetworkResolver::new());
+            let alternate = if nested { backups.clone() } else { root.path().join("store") };
+            resolver.set_alternate_path(mirror, alternate);
+            let engine = MockSyncEngine::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = SyncWorkerContext::new(0, TargetSyncConfig::try_from_config(&config).unwrap(),
+                engine.clone(), rx, None, true).with_resolver(resolver);
+            tx.send(SyncCommand::TriggerFullScan).unwrap();
+            drop(tx);
+            start_guarded_worker(ctx, vec![backups]).unwrap().join().unwrap();
+            assert_eq!(engine.full_scans_count(), 0);
+            assert!(engine.prune_archive_calls().is_empty());
+        }
     }
 
     #[test]
