@@ -1088,89 +1088,177 @@ pub fn system_root() -> PathBuf {
 }
 
 pub(crate) fn preprocess_config_toml(content: &str) -> String {
-    let mut result = String::with_capacity(content.len());
-    let mut in_dest_dirs_array = false;
+    let mut output = String::with_capacity(content.len());
+    let mut root = true;
+    let mut backup = false;
+    let mut value = TomlValueContext::default();
 
-    let has_bracket_outside_quotes = |s: &str, target: char| -> bool {
-        let mut in_q = false;
-        for ch in s.chars() {
-            if ch == '"' {
-                in_q = !in_q;
-            } else if ch == target && !in_q {
-                return true;
+    for line in content.split_inclusive('\n') {
+        let mut text = line;
+        if value.depth == 0 && value.multiline_quote.is_none() {
+            let trimmed = line.trim_start();
+            value.path = LegacyPath::None;
+            if trimmed.starts_with('[') {
+                root = false;
+                // Let TOML interpret quoted table names, whitespace, and comments.
+                // An exact [[backups]] header creates a single empty array element.
+                backup = toml::from_str::<toml::Table>(trimmed)
+                    .ok()
+                    .and_then(|mut table| table.remove("backups"))
+                    .is_some_and(|item| {
+                        item.as_array().is_some_and(|jobs| {
+                            matches!(jobs.as_slice(), [toml::Value::Table(job)] if job.is_empty())
+                        })
+                    });
+                output.push_str(line);
+                continue;
             }
-        }
-        false
-    };
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let is_config_line = (trimmed.starts_with("source_dir")
-            || trimmed.starts_with("dest_dir")
-            || trimmed.starts_with("destination_dir"))
-            && trimmed.contains('=');
-
-        let starts_dest_dirs = trimmed.starts_with("dest_dirs") && trimmed.contains('=');
-
-        if starts_dest_dirs {
-            // Check if array is multi-line (has opening bracket but no closing bracket outside quotes on this line)
-            if has_bracket_outside_quotes(trimmed, '[') && !has_bracket_outside_quotes(trimmed, ']')
-            {
-                in_dest_dirs_array = true;
-            }
-        }
-
-        if is_config_line || starts_dest_dirs || in_dest_dirs_array {
-            let processed = escape_backslashes_in_quotes(line);
-            result.push_str(&processed);
-            result.push('\n');
-
-            if in_dest_dirs_array && has_bracket_outside_quotes(trimmed, ']') {
-                in_dest_dirs_array = false;
-            }
-            continue;
-        }
-
-        result.push_str(line);
-        result.push('\n');
-    }
-    result
-}
-
-fn escape_backslashes_in_quotes(line: &str) -> String {
-    let mut result = String::with_capacity(line.len() * 2);
-    let mut in_quotes = false;
-    let mut is_start_of_quote = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-            is_start_of_quote = in_quotes;
-            result.push('"');
-        } else if c == '\\' && in_quotes {
-            let mut count = 1;
-            while chars.peek() == Some(&'\\') {
-                count += 1;
-                chars.next();
-            }
-            if is_start_of_quote && count == 2 {
-                result.push_str(r"\\\\");
-            } else if count == 1 {
-                result.push_str(r"\\");
-            } else {
-                for _ in 0..count {
-                    result.push('\\');
+            if let Some((key, rhs)) = line.split_once('=') {
+                value.path = legacy_path_key(key.trim(), root, backup);
+                if value.path != LegacyPath::None {
+                    output.push_str(key);
+                    output.push('=');
+                    text = rhs;
                 }
             }
-            is_start_of_quote = false;
-        } else {
-            if in_quotes {
-                is_start_of_quote = false;
+        }
+        value.copy_value(text, &mut output);
+    }
+    output
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LegacyPath {
+    #[default]
+    None,
+    Single,
+    Array,
+}
+
+fn legacy_path_key(key: &str, root: bool, backup: bool) -> LegacyPath {
+    let quoted;
+    let key = if key.starts_with(['"', '\'']) {
+        quoted = toml::from_str::<toml::Table>(&format!("{key} = false")).ok();
+        let Some((key, toml::Value::Boolean(_))) = quoted.as_ref().and_then(|table| table.iter().next())
+        else {
+            return LegacyPath::None;
+        };
+        key.as_str()
+    } else {
+        key
+    };
+    match key {
+        "source_dir" if root || backup => LegacyPath::Single,
+        "destination_dir" if backup => LegacyPath::Single,
+        "dest_dir" if root => LegacyPath::Single,
+        "dest_dirs" if root => LegacyPath::Array,
+        _ => LegacyPath::None,
+    }
+}
+
+/// Track enough TOML syntax to apply the legacy path rule only to its own values.
+/// The TOML parser still owns syntax validation.
+#[derive(Default)]
+struct TomlValueContext {
+    path: LegacyPath,
+    depth: usize,
+    multiline_quote: Option<char>,
+}
+
+impl TomlValueContext {
+    fn copy_value(&mut self, mut text: &str, output: &mut String) {
+        while !text.is_empty() {
+            if let Some(quote) = self.multiline_quote {
+                let Some(end) = toml_string_end(text, quote, true) else {
+                    break;
+                };
+                output.push_str(&text[..end]);
+                text = &text[end..];
+                self.multiline_quote = None;
+                continue;
             }
-            result.push(c);
+
+            let Some(start) = text.find(['#', '[', ']', '{', '}', '"', '\'']) else {
+                break;
+            };
+            output.push_str(&text[..start]);
+            text = &text[start..];
+            let token = char::from(text.as_bytes()[0]);
+            match token {
+                '#' => break,
+                '[' | '{' => self.depth += 1,
+                ']' | '}' => self.depth = self.depth.saturating_sub(1),
+                '"' | '\'' => {
+                    let count = text.bytes().take_while(|&b| b == token as u8).count();
+                    if count >= 3 {
+                        output.push_str(&text[..3]);
+                        text = &text[3..];
+                        self.multiline_quote = Some(token);
+                    } else if token == '"'
+                        && matches!(
+                            (self.path, self.depth),
+                            (LegacyPath::Single, 0) | (LegacyPath::Array, 1)
+                        )
+                    {
+                        // Windows paths cannot contain a quote. Even after a backslash
+                        // a quote ends the string, preserving legacy trailing separators.
+                        let end = text[1..].find('"').map_or(text.len(), |end| end + 2);
+                        copy_legacy_path(&text[..end], output);
+                        text = &text[end..];
+                    } else {
+                        let end = toml_string_end(&text[1..], token, false)
+                            .map_or(text.len(), |end| end + 1);
+                        output.push_str(&text[..end]);
+                        text = &text[end..];
+                    }
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            output.push(token);
+            text = &text[1..];
+        }
+        output.push_str(text);
+    }
+}
+
+fn toml_string_end(text: &str, quote: char, multiline: bool) -> Option<usize> {
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' && quote == '"' {
+            chars.next();
+        } else if ch == quote {
+            if !multiline {
+                return Some(index + 1);
+            }
+            let count = text[index..].bytes().take_while(|&b| b == quote as u8).count();
+            if count >= 3 {
+                return Some(index + count);
+            }
         }
     }
-    result
+    None
+}
+
+fn copy_legacy_path(text: &str, output: &mut String) {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        output.push(ch);
+        if ch == '\\' {
+            let mut count = 1;
+            while chars.next_if(|&(_, next)| next == '\\').is_some() {
+                count += 1;
+            }
+            // Single separators and the two-character UNC prefix are literal.
+            // Already TOML-escaped pairs, including a four-character prefix, stay as-is.
+            let escaped_count = match (index, count) {
+                (1, 2) => 4,
+                (_, 1) => 2,
+                _ => count,
+            };
+            output.extend(std::iter::repeat_n('\\', escaped_count - 1));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1737,6 +1825,84 @@ mod tests {
         assert_eq!(resolved[0].to_string_lossy(), r"Y:\Mill Processing\COMMON");
         assert_eq!(resolved[1].to_string_lossy(), r"Z:\Archive\Folder");
         assert_eq!(resolved[2].to_string_lossy(), r"X:\Backup\Files");
+    }
+
+    #[test]
+    fn legacy_paths_in_quoted_keys_and_commented_arrays() {
+        let input = r#"
+            "source_dir" = "C:\export"
+            'dest_dirs' = [ # ] "comment\unchanged"
+                'D:\Backup]"copy',
+                "\\server\share\backup",
+                "E:\next", # ]
+            ]
+        "#;
+        let processed = preprocess_config_toml(input);
+        assert!(processed.contains(r#"# ] "comment\unchanged""#));
+        let values: toml::Table = toml::from_str(&processed).unwrap();
+        assert_eq!(values["source_dir"].as_str(), Some(r"C:\export"));
+        let paths = values["dest_dirs"].as_array().unwrap();
+        assert_eq!(paths[0].as_str(), Some(r#"D:\Backup]"copy"#));
+        assert_eq!(paths[1].as_str(), Some(r"\\server\share\backup"));
+        assert_eq!(paths[2].as_str(), Some(r"E:\next"));
+    }
+
+    #[test]
+    fn legacy_builder_defaults_and_target_projection_match_v0_1_15() {
+        // Values from the builders and archived template at v0.1.15 (5f29a87).
+        let source = Path::new(r"C:\path\to\source");
+        let dest = Path::new(r"C:\path\to\destination");
+        let extra = Path::new(r"\\server\share\extra");
+        let mirror = Config::builder(source)
+            .dest_dir(dest)
+            .add_dest_dir(extra)
+            .build();
+        assert_eq!(mirror.source_dir(), source);
+        assert_eq!(mirror.resolved_dest_dirs(), [dest, extra]);
+
+        let projected = TargetSyncConfig::try_from_config(&mirror).unwrap();
+        assert_eq!(projected, TargetSyncConfig::builder(source, dest).build().unwrap());
+        assert_eq!(projected.block_size_bytes(), 1_048_576);
+        assert_eq!(projected.block_sync_threshold_bytes(), 10_485_760);
+        assert_eq!(projected.debounce_seconds(), 3);
+        assert_eq!(projected.retry_interval_seconds(), 10);
+        assert_eq!(projected.verification_mode(), VerificationMode::Full);
+        assert!(projected.verify_writes());
+        assert!(projected.propagate_deletions());
+    }
+
+    #[test]
+    fn legacy_path_escaping_respects_exact_keys_and_tables() {
+        let input = r#"
+            source_dir_note = "line\nnext"
+            notes = """
+source_dir = "line\nnext"
+[[other]]
+"""
+            "dest_dir" = "D:\backup"
+            [[ 'backups' ]] # recognized job table
+            'destination_dir' = "\\server\share\backup"
+            [backups.schedule]
+            source_dir = "line\nnext"
+            [[backups_extra]]
+            destination_dir = "line\nnext"
+        "#;
+        let values: toml::Table = toml::from_str(&preprocess_config_toml(input)).unwrap();
+        assert_eq!(values["source_dir_note"].as_str(), Some("line\nnext"));
+        assert!(values["notes"].as_str().unwrap().contains("line\nnext"));
+        assert_eq!(values["dest_dir"].as_str(), Some(r"D:\backup"));
+        assert_eq!(
+            values["backups"][0]["destination_dir"].as_str(),
+            Some(r"\\server\share\backup")
+        );
+        assert_eq!(
+            values["backups"][0]["schedule"]["source_dir"].as_str(),
+            Some("line\nnext")
+        );
+        assert_eq!(
+            values["backups_extra"][0]["destination_dir"].as_str(),
+            Some("line\nnext")
+        );
     }
 
     #[test]

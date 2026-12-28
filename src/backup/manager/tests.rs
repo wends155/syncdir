@@ -1080,3 +1080,173 @@ fn previous_publication_follows_bound_storage_across_path_aliases() {
         None
     );
 }
+
+#[test]
+fn civil_slot_survives_changed_zone_restart_and_calendar_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = job("mill");
+    let mut db = Journal::open(temp.path()).unwrap();
+    let now = utc(2026, 1, 1, 0);
+    let id = db.configure(&[settings.clone()], now).unwrap().remove(0).id;
+    let calendar = Calendar::parse(&settings.schedule).unwrap();
+    let fixed = FixedOffset::west_opt(6 * 3600).unwrap();
+    // Both zones agree in January, but only one advances in March.
+    assert_eq!(
+        calendar.next(&TransitionZone, now, None).unwrap(),
+        calendar.next(&fixed, now, None).unwrap()
+    );
+    for month in [3, 11] {
+        let day = if month == 3 { 8 } else { 1 };
+        let before = utc(2026, month, day, 6);
+        let slot = calendar.next(&TransitionZone, before, None).unwrap();
+        let changed = calendar.resolve(&fixed, slot.civil).unwrap();
+        assert_ne!(slot.utc, changed.utc);
+        let operation = db.enqueue_slot(&id, &slot, slot.utc).unwrap();
+        let attempt = db.begin_attempt(&operation, slot.utc).unwrap();
+        drop(db);
+        db = Journal::open(temp.path()).unwrap();
+        assert_eq!(db.enqueue_slot(&id, &changed, before).unwrap(), operation);
+        let pending = db.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].slot.as_ref(), Some(&slot));
+        let retry = db.begin_attempt(&operation, changed.utc).unwrap();
+        assert_ne!(attempt, retry);
+        let next = calendar.next(&fixed, before, Some(slot.civil)).unwrap();
+        assert!(next.civil > slot.civil);
+        db.complete(
+            &operation,
+            &retry,
+            changed.utc,
+            &("verified".into(), true, String::new()),
+            Some((&id, &next)),
+        )
+        .unwrap();
+        assert_eq!(db.enqueue_slot(&id, &slot, before).unwrap(), operation);
+        assert!(db.pending().unwrap().is_empty());
+    }
+    settings.schedule.frequency = "monthly".into();
+    settings.schedule.day_of_month = Some(26);
+    let generation = db.configure(&[settings.clone()], now).unwrap().remove(0);
+    let calendar = Calendar::parse(&settings.schedule).unwrap();
+    let due = calendar.next(&Utc, utc(2026, 12, 1, 0), None).unwrap();
+    let resumed = utc(2026, 12, 28, 10);
+    let op = db.enqueue_slot(&generation.id, &due, resumed).unwrap();
+    let attempt = db.begin_attempt(&op, resumed).unwrap();
+    db.fail(
+        &op,
+        &attempt,
+        resumed,
+        Some(resumed + CalendarDuration::minutes(15)),
+        Some("offline"),
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Journal::open(temp.path()).unwrap();
+    assert_eq!(db.pending().unwrap()[0].slot.as_ref(), Some(&due));
+    let next = calendar.next(&Utc, resumed, Some(due.civil)).unwrap();
+    assert_eq!(
+        due.civil.date(),
+        NaiveDate::from_ymd_opt(2026, 12, 26).unwrap()
+    );
+    assert_eq!(
+        next.civil.date(),
+        NaiveDate::from_ymd_opt(2027, 1, 26).unwrap()
+    );
+    settings.schedule.day_of_month = Some(29);
+    let edited = db.configure(&[settings], resumed).unwrap().remove(0);
+    assert_ne!(generation.id, edited.id);
+    assert!(db.pending().unwrap().is_empty());
+    assert_eq!(db.parked("mill").unwrap(), 1);
+}
+
+#[test]
+fn unchanged_after_schedule_edit_retains_snapshot_date_for_same_job_and_path() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Journal::open(root.path()).unwrap();
+    let mut spec = job("mill");
+    let created = utc(2026, 12, 1, 0);
+    for (hour, day, path, copied) in [
+        ("01:00", 1, "mill", true),
+        ("02:00", 2, "mill", false),
+        ("03:00", 3, "other", false),
+    ] {
+        spec.schedule.time = hour.into();
+        let checked = utc(2026, 12, day, 0);
+        let id = db.configure(&[spec.clone()], checked).unwrap().remove(0).id;
+        let op = db.request(&id, false, checked).unwrap();
+        let attempt = db.begin_attempt(&op, checked).unwrap();
+        db.complete(
+            &op,
+            &attempt,
+            checked,
+            &(path.into(), copied, String::new()),
+            None,
+        )
+        .unwrap();
+        let history = db.history(&id).unwrap().unwrap();
+        assert_eq!(history.last_check, checked);
+        assert_eq!(history.last_snapshot, (path == "mill").then_some(created));
+    }
+}
+
+#[test]
+fn bulk_and_force_compete_for_last_manual_slot_without_losing_due_work() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let jobs = [
+        fixture_job(root.path(), "mill"),
+        fixture_job(root.path(), "plant"),
+    ];
+    let mut db = Journal::open(&state).unwrap();
+    let old = Utc::now() - CalendarDuration::days(2);
+    let generations = db.configure(&jobs, old).unwrap();
+    for _ in 1..REQUEST_CAPACITY {
+        db.request(&generations[0].id, false, old).unwrap();
+    }
+    drop(db);
+    let (reached, release) = block_worker_at("write");
+    let manager = Manager::start(jobs.to_vec(), Default::default(), state.clone()).unwrap();
+    reached.recv_timeout(TEST_TIMEOUT).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (forced, bulk) = std::thread::scope(|scope| {
+        let force = scope.spawn(|| {
+            barrier.wait();
+            manager.handle().request("plant", true)
+        });
+        barrier.wait();
+        let bulk = jobs
+            .iter()
+            .map(|job| manager.handle().request(&job.id, false))
+            .collect::<Vec<_>>();
+        (force.join().unwrap(), bulk)
+    });
+    let accepted = usize::from(forced.is_ok()) + bulk.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(accepted, 1);
+    for error in bulk
+        .iter()
+        .chain([&forced])
+        .filter_map(|r| r.as_ref().err())
+    {
+        assert!(error.contains("queue is full"), "{error}");
+    }
+    let handle = manager.handle();
+    let shutdown = std::thread::spawn(move || drop(manager));
+    wait_until(|| handle.cancelled.load(Ordering::Acquire));
+    release.send(()).unwrap();
+    shutdown.join().unwrap();
+    let pending = Journal::open(&state).unwrap().pending().unwrap();
+    assert_eq!(pending.len(), REQUEST_CAPACITY + jobs.len());
+    assert_eq!(
+        pending.iter().filter(|r| r.force).count(),
+        usize::from(forced.is_ok())
+    );
+    for job in jobs {
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|r| r.job_id == job.id && r.slot.is_some())
+                .count(),
+            1
+        );
+    }
+}

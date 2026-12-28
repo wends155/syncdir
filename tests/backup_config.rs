@@ -26,10 +26,12 @@ fn load(text: &str) -> Result<ApplicationConfig, syncdir::error::SyncError> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
     std::fs::write(&file, text).unwrap();
-    let config = ApplicationConfig::load(&file)?;
-    config.validate()?;
-    assert_eq!(std::fs::read_to_string(file).unwrap(), text);
-    Ok(config)
+    let result = ApplicationConfig::load(&file).and_then(|config| {
+        config.validate()?;
+        Ok(config)
+    });
+    assert_eq!(std::fs::read(file).unwrap(), text.as_bytes());
+    result
 }
 
 #[test]
@@ -63,6 +65,45 @@ fn reject_ambiguous_incomplete_or_unsafe_jobs() {
         format!("[backup_settings]\nmax_concurrent_jobs = 2\n{JOB}"),
     ] {
         assert!(load(&input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn rejected_configuration_names_fields_without_echoing_values() {
+    const SECRET: &str = "redaction-sentinel";
+    let job = JOB.replace("ge-crusher", SECRET);
+    for (field, input) in [
+        ("source_dir", format!("debounce_seconds = 3\n{job}")),
+        ("id", job.replace(SECRET, "../redaction-sentinel")),
+        (
+            "backup_token",
+            job.replace("id =", "backup_token = 'redaction-sentinel'\nid ="),
+        ),
+        ("archive", format!("{job}\n[backups.archive]\nenabled = true")),
+        ("day_of_week", format!("{job}day_of_week = 'redaction-sentinel'\n")),
+        ("day_of_month", job.replace("26", "32")),
+        ("day_of_month", job.replace("26", "'redaction-sentinel'")),
+        ("frequency", job.replace("monthly", SECRET)),
+        ("time", job.replace("22:00", SECRET)),
+        ("enabled", job.replace("id =", "enabled = false\nid =")),
+        (
+            "max_concurrent_jobs",
+            format!("[backup_settings]\nmax_concurrent_jobs = 2\n{job}"),
+        ),
+        (
+            "retry_interval_minutes",
+            format!("[backup_settings]\nretry_interval_minutes = 0\n{job}"),
+        ),
+        (
+            "folder_pattern",
+            job.replace("id =", "folder_pattern = '{redaction-sentinel}'\nid ="),
+        ),
+        ("line", job.replace("22:00\"", SECRET)),
+    ] {
+        let error = load(&input).unwrap_err().to_string();
+        assert!(error.contains(field), "Expected {field} in {error}");
+        assert!(!error.contains(SECRET), "Raw value leaked in {error}");
+        assert!(!error.contains("[[backups]]"), "Raw TOML leaked in {error}");
     }
 }
 

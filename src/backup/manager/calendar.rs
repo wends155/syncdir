@@ -19,7 +19,7 @@ pub(super) struct Calendar {
     time: NaiveTime,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) struct Slot {
     pub civil: NaiveDateTime,
     pub utc: DateTime<Utc>,

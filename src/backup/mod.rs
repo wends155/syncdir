@@ -71,10 +71,46 @@ pub struct ApplicationConfig {
     settings: Settings,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: toml::Value) -> Result<T, SyncError> {
-    value
-        .try_into()
-        .map_err(|e: toml::de::Error| SyncError::config(e.message()))
+fn decode<T: serde::de::DeserializeOwned>(
+    section: &str,
+    value: toml::Value,
+) -> Result<T, SyncError> {
+    value.try_into().map_err(|error: toml::de::Error| {
+        // The decoder's type errors can include the supplied value. Keep only
+        // field names and the kind of problem in the public diagnostic.
+        let message = error.message();
+        let display = error.to_string();
+        let context = display
+            .strip_prefix(message)
+            .and_then(|tail| tail.strip_prefix("\nin `"))
+            .and_then(|tail| tail.strip_suffix("`\n"))
+            .filter(|path| path.split('.').all(field_name));
+        let location = match context {
+            Some(path) => format!("{section}.{path}"),
+            None => section.into(),
+        };
+        for (prefix, kind) in [("missing field `", "Missing"), ("unknown field `", "Unknown")] {
+            if let Some(tail) = message.strip_prefix(prefix) {
+                let field = tail
+                    .split_once('`')
+                    .filter(|(field, rest)| {
+                        field_name(field) && (rest.is_empty() || rest.starts_with(", expected "))
+                    });
+                return SyncError::config(match field {
+                    Some((field, _)) => format!("{kind} field {location}.{field}"),
+                    None => format!("{kind} field in {location}"),
+                });
+            }
+        }
+        SyncError::config(format!("Invalid value for {location}"))
+    })
+}
+
+fn field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn absolute(path: &Path) -> bool {
@@ -337,18 +373,6 @@ fn state_dir() -> Result<PathBuf, SyncError> {
 
 impl Job {
     fn validate(&self) -> Result<(), SyncError> {
-        let s = &self.schedule;
-        let valid = match s.frequency.as_str() {
-            "monthly" => matches!(s.day_of_month, Some(1..=31)) && s.day_of_week.is_none(),
-            "weekly" => {
-                s.day_of_month.is_none()
-                    && s.day_of_week
-                        .as_deref()
-                        .is_some_and(|d| d.parse::<chrono::Weekday>().is_ok())
-            }
-            "daily" => s.day_of_month.is_none() && s.day_of_week.is_none(),
-            _ => false,
-        };
         let reserved = matches!(
             self.id.to_ascii_uppercase().as_str(),
             "CON"
@@ -382,27 +406,53 @@ impl Job {
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || self.name.trim().is_empty()
-            || self.name.chars().any(char::is_control)
         {
-            return Err(SyncError::validation("Invalid backup id or display name"));
+            return Err(SyncError::validation("Invalid backups.id"));
         }
-        if !valid
-            || s.time.len() != 5
-            || chrono::NaiveTime::parse_from_str(&s.time, "%H:%M").is_err()
-        {
-            return Err(SyncError::validation(format!(
-                "Invalid schedule for {}",
-                self.id
-            )));
+        if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err(SyncError::validation("Invalid backups.name"));
         }
-        if !absolute(&self.source_dir)
-            || !absolute(&self.destination_dir)
-            || self.source_dir.file_name().is_none()
-        {
+        self.schedule.validate()?;
+        if !absolute(&self.source_dir) || self.source_dir.file_name().is_none() {
             return Err(SyncError::validation(
-                "Backups require absolute folder paths",
+                "backups.source_dir must identify an absolute folder below the drive or share root",
             ));
+        }
+        if !absolute(&self.destination_dir) {
+            return Err(SyncError::validation("backups.destination_dir must be absolute"));
+        }
+        Ok(())
+    }
+}
+
+impl Schedule {
+    fn validate(&self) -> Result<(), SyncError> {
+        let invalid = match self.frequency.as_str() {
+            "monthly" if self.day_of_week.is_some() => {
+                Some("backups.schedule.day_of_week is only allowed for weekly schedules")
+            }
+            "monthly" if !matches!(self.day_of_month, Some(1..=31)) => {
+                Some("backups.schedule.day_of_month must be 1–31 for monthly schedules")
+            }
+            "weekly" | "daily" if self.day_of_month.is_some() => {
+                Some("backups.schedule.day_of_month is only allowed for monthly schedules")
+            }
+            "weekly" if self.day_of_week.as_deref().and_then(|d| d.parse::<chrono::Weekday>().ok()).is_none() => {
+                Some("backups.schedule.day_of_week must be a weekday for weekly schedules")
+            }
+            "daily" if self.day_of_week.is_some() => {
+                Some("backups.schedule.day_of_week is only allowed for weekly schedules")
+            }
+            "monthly" | "weekly" | "daily" => None,
+            _ => Some("backups.schedule.frequency must be monthly, weekly or daily"),
+        };
+        if let Some(message) = invalid {
+            return Err(SyncError::validation(message));
+        }
+        if !matches!(self.time.as_bytes(), [b'0'..=b'9', b'0'..=b'9', b':', b'0'..=b'9', b'0'..=b'9'])
+            || chrono::NaiveTime::parse_from_str(&self.time, "%H:%M").is_err()
+        {
+            return Err(SyncError::validation("backups.schedule.time must be HH:MM in 24-hour time"));
         }
         Ok(())
     }
@@ -415,22 +465,30 @@ impl ApplicationConfig {
     pub fn load(path: &Path) -> Result<Self, SyncError> {
         let text = std::fs::read_to_string(path)?;
         let parsed = crate::config::preprocess_config_toml(&text);
-        let mut table =
-            toml::from_str::<toml::Table>(&parsed).map_err(|e| SyncError::config(e.message()))?;
+        let mut table = toml::from_str::<toml::Table>(&parsed).map_err(|error| {
+            let Some(span) = error.span() else {
+                return SyncError::config("Invalid TOML");
+            };
+            let line = 1 + parsed.as_bytes()[..span.start.min(parsed.len())]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            SyncError::config(format!("Invalid TOML at line {line}"))
+        })?;
         let settings = table
             .remove("backup_settings")
-            .map(decode)
+            .map(|value| decode("backup_settings", value))
             .transpose()?
             .unwrap_or_default();
         let mut jobs: Vec<Job> = table
             .remove("backups")
-            .map(decode)
+            .map(|value| decode("backups", value))
             .transpose()?
             .unwrap_or_default();
         let sync: Option<Config> = if table.is_empty() {
             None
         } else {
-            Some(decode(toml::Value::Table(table))?)
+            Some(decode("mirror", toml::Value::Table(table))?)
         };
         if !jobs.is_empty() {
             let mut writers = vec![Config::default_app_dir()?, state_dir()?];
@@ -465,11 +523,14 @@ impl ApplicationConfig {
     }
 
     pub(crate) fn validate_with(&self, resolver: &dyn NetworkResolver) -> Result<(), SyncError> {
-        if self.settings.max_concurrent_jobs != 1
-            || !(1..=525600).contains(&self.settings.retry_interval_minutes)
-        {
+        if self.settings.max_concurrent_jobs != 1 {
             return Err(SyncError::validation(
-                "Use one backup worker and a retry interval of 1–525600 minutes",
+                "backup_settings.max_concurrent_jobs must be 1",
+            ));
+        }
+        if !(1..=525600).contains(&self.settings.retry_interval_minutes) {
+            return Err(SyncError::validation(
+                "backup_settings.retry_interval_minutes must be 1–525600",
             ));
         }
         if let Some(c) = &self.sync {
@@ -490,15 +551,16 @@ impl ApplicationConfig {
             }
         } else if !self.jobs.iter().any(|j| j.enabled) {
             return Err(SyncError::validation(
-                "Configure a mirror or enable at least one backup job",
+                "Configure a mirror or set backups.enabled to true for at least one job",
             ));
         }
         let mut ids = std::collections::HashSet::new();
         for j in &self.jobs {
             j.validate()?;
-            snapshot::validate_pattern(j).map_err(SyncError::validation)?;
+            snapshot::validate_pattern(j)
+                .map_err(|_| SyncError::validation("Invalid backups.folder_pattern"))?;
             if !ids.insert(j.id.to_ascii_lowercase()) {
-                return Err(SyncError::validation("Duplicate backup id"));
+                return Err(SyncError::validation("Duplicate backups.id"));
             }
             validate_roles(j, resolver).map_err(SyncError::validation)?;
         }
@@ -611,6 +673,68 @@ impl ApplicationConfig {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn combined_and_backup_only_preserve_paths_defaults_and_table_ownership() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("config.toml");
+        let backup = r#"
+[backup_settings]
+bandwidth_limit_mbps = 12
+
+[[backups]]
+id = 'sag-mill'
+name = 'SAG Mill'
+'source_dir' = 'C:\ABB\Exports\SAGMill'
+"destination_dir" = "\\nas\backups\ABB"
+[backups.schedule]
+frequency = 'monthly'
+day_of_month = 26
+time = '22:00'
+
+[[backups]]
+id = 'crusher'
+name = 'Crusher'
+enabled = false
+source_dir = 'C:\GE\Exports\Crusher'
+destination_dir = '\\nas\backups\GE'
+skip_unchanged = false
+folder_pattern = '{year}/{source_name}'
+[backups.schedule]
+frequency = 'weekly'
+day_of_week = 'Sunday'
+time = '21:00'
+"#;
+        let mirror = include_str!("../../tests/fixtures/v0.1.15.toml").replace("\r\n", "\n");
+        for prefix in ["", &mirror] {
+            let input = format!("{prefix}{backup}").replace('\n', "\r\n");
+            std::fs::write(&path, input.as_bytes()).unwrap();
+            let app = ApplicationConfig::load(&path).unwrap();
+            assert_eq!(app.sync.is_some(), !prefix.is_empty());
+            assert_eq!(app.jobs.len(), 2);
+            assert_eq!(app.settings.max_concurrent_jobs, 1);
+            assert_eq!(app.settings.bandwidth_limit_mbps, 12);
+            assert_eq!(app.settings.retry_interval_minutes, 15);
+            let first = &app.jobs[0];
+            assert!(first.enabled);
+            assert!(first.skip_unchanged);
+            assert_eq!(first.folder_pattern, pattern());
+            assert_eq!(first.source_dir, Path::new(r"C:\ABB\Exports\SAGMill"));
+            assert_eq!(first.destination_dir, Path::new(r"\\nas\backups\ABB"));
+            assert_eq!(first.schedule.day_of_month, Some(26));
+            assert_eq!(first.schedule.day_of_week, None);
+            let second = &app.jobs[1];
+            assert!(!second.enabled);
+            assert!(!second.skip_unchanged);
+            assert_eq!(second.folder_pattern, "{year}/{source_name}");
+            assert_eq!(second.source_dir, Path::new(r"C:\GE\Exports\Crusher"));
+            assert_eq!(second.destination_dir, Path::new(r"\\nas\backups\GE"));
+            assert_eq!(second.schedule.day_of_month, None);
+            assert_eq!(second.schedule.day_of_week.as_deref(), Some("Sunday"));
+            assert_eq!(std::fs::read(&path).unwrap(), input.as_bytes());
+        }
+    }
 
     #[cfg(windows)]
     #[test]

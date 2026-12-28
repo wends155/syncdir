@@ -368,9 +368,14 @@ impl Journal {
         self.connection
             .query_row(
                 "SELECT c.checked_at, c.path, c.warning,
-                (SELECT c2.checked_at FROM completions c2 JOIN requests r2 ON r2.id = c2.operation
-                 WHERE r2.generation = r.generation AND c2.created = 1 ORDER BY c2.seq DESC LIMIT 1)
+                original.checked_at
              FROM completions c JOIN requests r ON r.id = c.operation
+             JOIN generations g ON g.id = r.generation
+             LEFT JOIN completions original ON original.seq = (
+                 SELECT c2.seq FROM completions c2 JOIN requests r2 ON r2.id = c2.operation
+                 JOIN generations g2 ON g2.id = r2.generation
+                 WHERE g2.job_id = g.job_id AND c2.path = c.path AND c2.created = 1
+                   AND c2.seq <= c.seq ORDER BY c2.seq DESC LIMIT 1)
              WHERE r.generation = ?1 ORDER BY c.seq DESC LIMIT 1",
                 [generation],
                 |row| {
