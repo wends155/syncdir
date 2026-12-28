@@ -381,7 +381,8 @@ impl Journal {
     }
 
     pub(super) fn history(&self, generation: &str) -> Result<Option<History>, String> {
-        self.connection
+        let mut history = self
+            .connection
             .query_row(
                 "SELECT c.checked_at, c.path, c.warning,
                 original.checked_at, original.operation, publication.publication_intent
@@ -397,7 +398,9 @@ impl Journal {
                 [generation],
                 |row| {
                     Ok(History {
-                        publication: row.get::<_, Option<String>>(4)?.zip(row.get(5)?),
+                        publication: row
+                            .get::<_, Option<String>>(4)?
+                            .zip(Some(row.get::<_, Option<u32>>(5)?.unwrap_or_default())),
                         last_check: read_timestamp(row, 0)?.ok_or(rusqlite::Error::InvalidQuery)?,
                         latest: PathBuf::from(row.get::<_, String>(1)?),
                         warning: row.get(2)?,
@@ -406,7 +409,30 @@ impl Journal {
                 },
             )
             .optional()
-            .map_err(db)
+            .map_err(db)?;
+        // A verified unchanged check may use a different spelling of the same
+        // bound root. Only carry the date across if the relative path agrees.
+        if let Some(item) = history.as_mut()
+            && item.publication.is_none()
+        {
+            let (job, root):(String,String)=self.connection.query_row(
+                "SELECT job_id, json_extract(configuration,'$[1]') FROM generations WHERE id=?1",
+                [generation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(db)?;
+            if let Some(op) = self.previous_publication(&job, Path::new(&root))? {
+                let (original, folder, when, intent):(String,String,_,Option<u32>)=self.connection.query_row(
+                    "SELECT json_extract(g.configuration,'$[1]'),c.path,c.checked_at,r.publication_intent
+                     FROM completions c JOIN requests r ON r.id=c.operation
+                     JOIN generations g ON g.id=r.generation WHERE c.operation=?1",
+                    [&op], |r|Ok((r.get(0)?,r.get(1)?,read_timestamp(r,2)?,r.get(3)?))).map_err(db)?;
+                if let Ok(relative) = Path::new(&folder).strip_prefix(original)
+                    && item.latest == Path::new(&root).join(relative)
+                {
+                    item.last_snapshot = when;
+                    item.publication = Some((op, intent.unwrap_or_default()));
+                }
+            }
+        }
+        Ok(history)
     }
 
     pub(super) fn previous_publication(

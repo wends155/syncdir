@@ -1071,8 +1071,25 @@ fn previous_publication_follows_bound_storage_across_path_aliases() {
     journal.bind_destination(alias, "storage-id").unwrap();
     assert_eq!(
         journal.previous_publication("mill", alias).unwrap(),
-        Some(operation)
+        Some(operation.clone())
     );
+    let mut new_job = original.clone();
+    new_job.destination_dir = alias.into();
+    let edited = journal.configure(&[new_job], now).unwrap().remove(0);
+    let check = journal.request(&edited.id, false, now).unwrap();
+    let attempt = journal.begin_attempt(&check, now).unwrap();
+    journal
+        .complete(
+            &check,
+            &attempt,
+            now,
+            &(alias.join("published"), false, String::new()),
+            None,
+        )
+        .unwrap();
+    let history = journal.history(&edited.id).unwrap().unwrap();
+    assert_eq!(history.last_snapshot.unwrap().timestamp(), now.timestamp());
+    assert_eq!(history.publication.unwrap().0, operation);
     let different = Path::new("different-storage");
     journal.bind_destination(different, "different-id").unwrap();
     assert_eq!(
@@ -1316,5 +1333,75 @@ fn disconnected_access_denied_and_unknown_errors_remain_distinct() {
     assert_eq!(
         Availability::from(std::io::Error::other("unclassified")),
         Availability::Unknown
+    );
+}
+
+#[test]
+fn location_probe_fences_remaps_before_first_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = fixture_job(root.path(), "mill");
+    let manager = Manager::start(
+        vec![spec.clone()],
+        Default::default(),
+        root.path().join("state"),
+    )
+    .unwrap();
+    let location = manager.handle().destination("mill").unwrap();
+    location.with_folder(|_| {}).unwrap();
+    fs::rename(&spec.destination_dir, root.path().join("old")).unwrap();
+    fs::create_dir(&spec.destination_dir).unwrap();
+    assert!(
+        location
+            .with_folder(|_| panic!("unbound shortcut opened a different directory"))
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_completion_uses_existing_local_receipt_without_republishing() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let spec = fixture_job(root.path(), "mill");
+    let manager = Manager::start(vec![spec.clone()], Default::default(), state.clone()).unwrap();
+    manager.handle().request("mill", true).unwrap();
+    wait_until(|| manager.handle().latest("mill").is_some());
+    let path = manager.handle().latest("mill").unwrap();
+    drop(manager);
+    for intent in [None, Some(0)] {
+        rusqlite::Connection::open(state.join("backup_state.db"))
+            .unwrap()
+            .execute("UPDATE requests SET publication_intent=?1", [intent])
+            .unwrap();
+        let manager =
+            Manager::start(vec![spec.clone()], Default::default(), state.clone()).unwrap();
+        manager
+            .handle()
+            .snapshot("mill")
+            .unwrap()
+            .with_folder(|p| assert_eq!(p, path))
+            .unwrap();
+        assert_eq!(publication_count(&spec), 1);
+    }
+}
+
+#[test]
+fn recovery_status_wins_over_older_retry_for_the_same_job() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Journal::open(root.path()).unwrap();
+    let now = Utc::now();
+    let generation = db.configure(&[job("mill")], now).unwrap().remove(0);
+    for (force, error) in [
+        (false, "offline"),
+        (true, "uncertain: lost acknowledgement"),
+    ] {
+        let request = db.request(&generation.id, force, now).unwrap();
+        let attempt = db.begin_attempt(&request, now).unwrap();
+        db.fail(&request, &attempt, now, None, Some(error)).unwrap();
+    }
+    let pending = db.pending().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        super::activity_after_failure(super::priority_failure(&pending, "mill").unwrap())
+            .starts_with("Recovery required")
     );
 }

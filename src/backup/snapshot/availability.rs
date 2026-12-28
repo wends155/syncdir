@@ -28,6 +28,8 @@ impl From<io::Error> for Availability {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Revision {
+    // Cloned menu selections share only a read-only observation, never a writer binding.
+    pub(in crate::backup) observed: std::sync::Arc<std::sync::OnceLock<paths::Identity>>,
     pub(in crate::backup) root: PathBuf,
     pub(in crate::backup) identity: Option<String>,
     pub(in crate::backup) state: PathBuf,
@@ -47,25 +49,47 @@ impl Revision {
         {
             return Err(Availability::Unknown);
         }
+        if self.identity.is_none() && self.observed.get_or_init(|| root.clone()) != root {
+            return Err(Availability::Unknown);
+        }
         let Some((path, operation, intent)) = &self.snapshot else {
             open(&self.root);
             return Ok(());
         };
-        if !paths::component(operation) || !paths::component(&self.job) || *intent == 0 {
+        if !paths::component(operation) || !paths::component(&self.job) {
             return Err(Availability::Unknown);
         }
         let receipt_path = self
             .state
             .join("backup-intents")
             .join(&self.job)
-            .join(operation)
-            .join(intent_file(*intent));
+            .join(operation);
+        let _pins = paths::ancestors(&receipt_path).map_err(|_| Availability::Unknown)?;
+        // Migrated v1 completions lack a journaled intent number. Consult the
+        // last persisted local receipt without creating or modifying anything.
+        let number = if *intent == 0 {
+            let paths = super::read_dir_paths(&receipt_path).map_err(|_| Availability::Unknown)?;
+            let latest = paths
+                .iter()
+                .filter(|p| p.extension().is_none_or(|x| x != "tmp"))
+                .max()
+                .ok_or(Availability::Unknown)?;
+            super::json_stem(latest)
+                .map_err(|_| Availability::Unknown)?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(Availability::Unknown)?
+        } else {
+            *intent
+        };
+        let receipt_path = receipt_path.join(intent_file(number));
         let receipt: LocalIntent = read_record(&receipt_path).map_err(|_| Availability::Unknown)?;
         let relative =
             paths::published_relative(&receipt.final_path).map_err(|_| Availability::Unknown)?;
         if receipt.version != VERSION
             || receipt.operation_id != *operation
-            || receipt.intent != *intent
+            || receipt.intent != number
             || receipt.job_id != self.job
             || receipt.destination_id != *root
             || self.root.join(relative) != *path

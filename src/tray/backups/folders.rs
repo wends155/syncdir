@@ -210,6 +210,17 @@ impl FolderActions {
             let index = self.next_probe.get();
             let job = index / FolderKind::ALL.len();
             let kind = FolderKind::ALL[index % FolderKind::ALL.len()];
+            // Keep one slow share from tying up both workers for a single job.
+            // Prefer the least recently checked action so neither shortcut starves.
+            let pair = &states[job];
+            if pair.iter().any(|item| item.pending.is_some())
+                || pair.iter().any(|item| {
+                    item.revision.is_some() && item.last_result < pair[kind as usize].last_result
+                })
+            {
+                self.next_probe.set((index + 1) % count);
+                continue;
+            }
             let state = &mut states[job][kind as usize];
             if let Some(revision) = &state.revision
                 && state.pending.is_none()

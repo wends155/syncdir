@@ -134,6 +134,7 @@ impl Manager {
                 id.clone(),
                 Status {
                     destination: Revision {
+                        observed: Default::default(),
                         root: job.destination_dir.clone(),
                         identity: journal.bound_identity(&job.destination_dir)?,
                         generation: generation.id.clone(),
@@ -548,10 +549,7 @@ impl Controller {
                 state.next = entry.generation.next.map(|slot| slot.utc);
                 state.activity = if self.running.as_deref() == Some(id) {
                     "Running".into()
-                } else if let Some(request) = pending
-                    .iter()
-                    .find(|request| request.job_id == *id && request.error.is_some())
-                {
+                } else if let Some(request) = priority_failure(&pending, id) {
                     activity_after_failure(request)
                 } else if pending
                     .iter()
@@ -831,6 +829,17 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn priority_failure<'a>(pending: &'a [Pending], job: &str) -> Option<&'a Pending> {
+    pending
+        .iter()
+        .filter(|r| r.job_id == job && r.error.is_some())
+        .min_by_key(|r| match r.error.as_deref().unwrap_or_default() {
+            error if error.starts_with("uncertain:") => 0,
+            error if error.starts_with("blocked:") => 1,
+            _ => 2,
+        })
 }
 
 fn activity_after_failure(request: &Pending) -> String {
