@@ -1205,6 +1205,21 @@ impl TomlValueContext {
                 '"' | '\'' => {
                     let count = text.bytes().take_while(|&b| b == token as u8).count();
                     if count >= 3 {
+                        // Preserve literal separators in the legacy same-line
+                        // triple-quoted spelling, including Windows UNC prefixes.
+                        if token == '"'
+                            && matches!(
+                                (self.path, self.depth),
+                                (LegacyPath::Single, 0) | (LegacyPath::Array, 1)
+                            )
+                            && let Some(end) = text[3..].find(r#"""""#)
+                        {
+                            output.push_str(&text[..2]);
+                            copy_legacy_path(&text[2..end + 4], output);
+                            output.push_str(&text[end + 4..end + 6]);
+                            text = &text[end + 6..];
+                            continue;
+                        }
                         output.push_str(&text[..3]);
                         text = &text[3..];
                         self.multiline_quote = Some(token);
@@ -1842,6 +1857,17 @@ mod tests {
         assert_eq!(resolved[0].to_string_lossy(), r"Y:\Mill Processing\COMMON");
         assert_eq!(resolved[1].to_string_lossy(), r"Z:\Archive\Folder");
         assert_eq!(resolved[2].to_string_lossy(), r"X:\Backup\Files");
+    }
+
+    #[test]
+    fn same_line_triple_quoted_paths_keep_literal_windows_separators() {
+        let input = r#"source_dir = """C:\Projects"""
+dest_dirs = ["""D:\Backups\u0041""", """\\nas\site\temp"""]
+"#;
+        let values: toml::Table = toml::from_str(&preprocess_config_toml(input)).unwrap();
+        assert_eq!(values["source_dir"].as_str(), Some(r"C:\Projects"));
+        assert_eq!(values["dest_dirs"][0].as_str(), Some(r"D:\Backups\u0041"));
+        assert_eq!(values["dest_dirs"][1].as_str(), Some(r"\\nas\site\temp"));
     }
 
     #[test]

@@ -737,3 +737,32 @@ fn changed_latest_payload_during_final_source_scan_is_not_unchanged() {
     );
     assert!(result.is_err(), "{result:?}");
 }
+
+#[cfg(windows)]
+#[test]
+fn combined_mirror_refuses_unreadable_backup_ancestor() {
+    let (_root, mirror, protected) = fixture();
+    let nested = protected.join("project");
+    fs::create_dir(&nested).unwrap();
+    let resolver = crate::net::MockNetworkResolver::new();
+    assert!(crate::backup::mirror_isolated(
+        &mirror,
+        std::slice::from_ref(&nested),
+        &resolver
+    ));
+    with_hook(
+        move |event| {
+            if matches!(event, Event::DirectoryOpen(path) if path == protected) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+        || {
+            assert!(!crate::backup::mirror_isolated(
+                &mirror,
+                &[nested],
+                &resolver
+            ))
+        },
+    );
+}

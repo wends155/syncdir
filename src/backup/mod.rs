@@ -258,7 +258,7 @@ fn physical_overlap(a: &Path, b: &Path) -> bool {
     (a == l && ancestor(&left, r)) || (b == r && ancestor(&right, l))
 }
 
-pub(crate) fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
+fn overlaps(a: &Path, b: &Path, resolver: &dyn NetworkResolver) -> bool {
     let right = aliases(b, resolver);
     aliases(a, resolver)
         .iter()
@@ -296,33 +296,43 @@ fn offline_sibling(path: &Path, roots: [&Path; 2], error: &std::io::Error) -> bo
         && roots.into_iter().all(fixed_local_drive)
 }
 
+// Resolve missing leaves from the nearest existing parent. An error opening
+// any ancestor of that parent must not be mistaken for disjoint storage.
+fn identifiable(path: &Path, roots: [&Path; 2]) -> bool {
+    for parent in path.ancestors().filter(|p| p.is_absolute()) {
+        match parent.canonicalize() {
+            Ok(_) => return snapshot::paths::ancestors(parent).is_ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            #[cfg(windows)]
+            Err(e) if offline_sibling(path, roots, &e) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+pub(crate) fn mirror_isolated(
+    target: &Path,
+    protected: &[PathBuf],
+    resolver: &dyn NetworkResolver,
+) -> bool {
+    protected.is_empty()
+        || (identifiable(target, [target, target])
+            && protected.iter().all(|root| {
+                identifiable(root, [target, target]) && !overlaps(target, root, resolver)
+            }))
+}
+
 fn validate_runtime(job: &Job) -> Result<(), String> {
-    // Missing leaves are valid for mirrors, but the nearest existing
-    // ancestor must be resolvable before we can prove path isolation.
-    for path in job
+    let roots = [job.source_dir.as_path(), job.destination_dir.as_path()];
+    if !job
         .protected
         .iter()
-        .chain([&job.source_dir, &job.destination_dir])
+        .map(PathBuf::as_path)
+        .chain(roots)
+        .all(|path| identifiable(path, roots))
     {
-        let mut resolved = false;
-        for parent in path.ancestors() {
-            match parent.canonicalize() {
-                Ok(_) => {
-                    resolved = true;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                #[cfg(windows)]
-                Err(e) if offline_sibling(path, [&job.source_dir, &job.destination_dir], &e) => {
-                    resolved = true;
-                    break;
-                }
-                Err(e) => return Err(format!("Cannot verify root isolation for {}: {e}", job.id)),
-            }
-        }
-        if !resolved {
-            return Err(format!("Cannot verify root isolation for {}", job.id));
-        }
+        return Err(format!("Cannot verify root isolation for {}", job.id));
     }
     validate_roles(job, &Win32NetworkResolver)
 }

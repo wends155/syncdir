@@ -572,10 +572,8 @@ pub(crate) fn start_guarded_worker<E: SyncEngine + 'static>(
             // An alternate UNC path can change after startup. Keep this check on
             // the worker, ahead of reconnect scans and explicit full scans alike.
             let isolated = |monitor: &mut ReachabilityMonitor| {
-                if protected.iter().any(|root| {
-                    crate::backup::overlaps(monitor.active_dest(), root, monitor.resolver.as_ref())
-                }) {
-                    tracing::error!(target_index, "Mirror target overlaps a protected backup root");
+                if !crate::backup::mirror_isolated(monitor.active_dest(), &protected, monitor.resolver.as_ref()) {
+                    tracing::error!(target_index, "Cannot confirm mirror isolation from protected backup roots");
                     monitor.mark_offline(observer.as_ref());
                     return false;
                 }
@@ -719,7 +717,7 @@ pub(crate) fn start_guarded_worker<E: SyncEngine + 'static>(
                 let now = Instant::now();
 
                 if reachability.is_dest_online() && !protected.is_empty()
-                    && (state.should_prune_archive(now) || !queue.is_empty()
+                    && (state.should_prune_archive(now) || queue.earliest_deadline().is_some_and(|due| due <= now)
                         || verification.as_ref().is_some_and(|schedule| schedule.due(now))
                         || state.needs_catchup_scan())
                     && !isolated(&mut reachability)
@@ -913,7 +911,7 @@ pub(crate) fn start_guarded_worker<E: SyncEngine + 'static>(
                 }
 
                 if let Some(schedule) = verification.as_mut()
-                    && schedule.due(Instant::now())
+                    && schedule.due(now)
                     && source_connectivity.is_online()
                     && reachability.is_dest_online()
                 {
