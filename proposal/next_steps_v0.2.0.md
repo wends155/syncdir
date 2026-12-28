@@ -1,12 +1,29 @@
 # syncdir v0.2.0 remaining work and release decision
 
-**Release decision · 2026-12-28** — Proceed with v0.2.0. The plan below records pre-release work. The [site checks](../docs/backup-acceptance.md) for two workstations on the intended NAS or Windows share (M01) and sign-in, sleep, resume and rollback (M04) remain open. Validate throughput before deployment.
+**Released 2026-12-28** · [v0.2.0](https://github.com/wends155/syncdir/releases/tag/v0.2.0) · [Release evidence](tasks_v0.2.0.md#release-evidence)
+
+## Remaining deployment checks
+
+Use the [site acceptance record](../docs/backup-acceptance.md) with the released ZIP, disposable accounts and synthetic files. Record each storage target separately.
+
+- [ ] **M01 · Windows share** — Use two workstations to test competing writers, disconnects during copy and publication, and recovery after two restarts. Verify one revision per completed request and intact unrelated files.
+- [ ] **M01 · NAS** — Repeat on the intended NAS. Record permissions, SMB dialect, locking and recovery. Include mapped drives, aliases or short paths if used at the site. Mark unobserved interruption windows inconclusive.
+- [ ] **M04 · Windows session** — Miss a scheduled slot before sign-in and repeat across sleep and resume. Confirm a single catch-up per outage, responsive tray and mirror, clean reload and exit, and a disposable downgrade to v0.1.15 with backup history intact.
+- [ ] **B24 · Site performance** — Repeat the 100 MB and 1 GB probes on comparable hardware. Measure backup duration and concurrent mirror delay on each intended share under the configured bandwidth cap. Confirm the schedule fits the site's backup window.
+
+**Optional M02 and M03** — Engineering staff may check recovered ABB Compact Control Builder and GE PAC Machine Edition exports using existing site procedures. Keep recovered files isolated from live projects and controllers. The hosted B26 check covers file recovery only.
+
+The [roadmap](proposal_v0.2.0.md#7-phased-release-roadmap) separates proposed ZIP archival and retention from deployment work.
+
+## Historical pre-release plan
+
+The sections below preserve the original sequence and candidate evidence. The release record above supersedes the earlier hold decision. Unchecked planning items below do not establish a failed or missing test.
 
 The final code review build at `3e90cd6` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52216241400), [desktop tests](https://github.com/wends155/syncdir/actions/runs/52216244605) and [package checks](https://github.com/wends155/syncdir/actions/runs/52216247640). Its 100 MB and 1 GB probes took 11.214 s and 19.936 s, compared with 8.189 s and 10.766 s on `04d95ed`. These were different hosted machines. Repeat the comparison on the same hardware before attributing the difference to a code change.
 
 [Requirements](proposal_v0.2.0.md) · [Original objectives and test contracts](implementation_plan_v0.2.0.md) · [Execution checklist and evidence register](tasks_v0.2.0.md) · [Operator guide](../docs/backups.md)
 
-## Starting point
+## Starting point (historical)
 
 Use `feat/scheduled-backups-v0.2.0` at [04d95ed](https://github.com/wends155/syncdir/commit/04d95edee1898654c8edaa0745ee909c88ec4a48) as the tested baseline. P0 and P1 established dependencies and configuration. P2–P5 shipped together on the branch in `d803490`. P6 added Windows automation, documentation and recovery fixes through `04d95ed`. Some planned files were consolidated. Use the implementation map in the checklist before opening a new task for an unchecked file.
 
@@ -83,7 +100,7 @@ Use disposable copies away from production controllers. Required file recovery e
 - [ ] After release authorization, align Cargo.toml and Cargo.lock with 0.2.0, finalize README and date the changelog. Repeat all three workflows on the exact release candidate. Reassess manual evidence for any changed behavior and repeat affected checks.
 - [ ] Merge only after approval. Verify the intended release revision and checks before tagging. Verify the tag-built ZIP, SHA-256, executable version and extracted smoke results before publication. Confirm published downloads and rollback instructions afterward.
 
-ZIP archival stays in v0.2.1. Retention and catalog reconstruction stay in v0.2.2. No merge, tag or publication is authorized by this plan.
+ZIP archival stays in v0.2.1. Retention and catalog reconstruction stay in v0.2.2. The subsequent release authorization covered v0.2.0 only.
 
 ## Ownership and evidence
 

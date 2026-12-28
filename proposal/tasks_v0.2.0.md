@@ -2,9 +2,27 @@
 
 [Implementation plan](implementation_plan_v0.2.0.md) · [Proposal](proposal_v0.2.0.md) · [Remaining work and release decision](next_steps_v0.2.0.md)
 
-This checklist records work on the feature branch. Unchecked items include partial coverage and consolidated file splits. See the [release decision](next_steps_v0.2.0.md) for remaining deployment checks.
+## Release evidence
 
-The first integrated baseline at `ac7377f` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52023082359), [desktop](https://github.com/wends155/syncdir/actions/runs/52023085259) and [package checks](https://github.com/wends155/syncdir/actions/runs/52023088235). Recheck the branch head after recovery changes.
+[Published v0.2.0](https://github.com/wends155/syncdir/releases/tag/v0.2.0) · [a69b351510b88d28fb3f4e9fde84a06375502a46](https://github.com/wends155/syncdir/commit/a69b351510b88d28fb3f4e9fde84a06375502a46) · [Remaining deployment checks](next_steps_v0.2.0.md#remaining-deployment-checks)
+
+| Check | Result on the release commit |
+| --- | --- |
+| [Windows CI](https://github.com/wends155/syncdir/actions/runs/52218097528) | 350 standard tests passed. Formatting, Clippy and Rustdoc passed. The SMB loopback fixture and storage probe ran separately and passed. The registry mutation test remained skipped. |
+| [Windows desktop](https://github.com/wends155/syncdir/actions/runs/52218097523) | Passed backup-only and combined operation, reload, recovery, downgrade and B26 independent file restore with five damaged copies rejected. |
+| [Windows package](https://github.com/wends155/syncdir/actions/runs/52218098413) and [staging](https://github.com/wends155/syncdir/actions/runs/52218766046) | Tag-built ZIP and checksum verified. The README matched the repository and the executable matched the packaged smoke test. |
+| B24 hosted storage | 1,000 files totaling 100 MB took 8.537 s. One 1 GB file took 14.132 s. Different hosted runners limit comparisons with earlier revisions. |
+| B25 documentation | TOML syntax, 85 local links and nine rendered diagrams checked before release. |
+
+ZIP SHA-256 `c62f6a6149a5e1e33c46fbb0bb597a058c606b32da015376278352e8e8c3f1c2`
+
+Executable SHA-256 `abc22e1d75076c444e10119e826c5adf648c30b6c68f80a701e9e0eadcae66cc`
+
+## Historical implementation checklist
+
+The entries below record planned tasks and earlier coverage. Some modules were consolidated. Passing a workflow establishes its automated assertions only. See the deployment checklist above for open site work.
+
+The first integrated baseline at `ac7377f` passed [Windows CI](https://github.com/wends155/syncdir/actions/runs/52023082359), [desktop](https://github.com/wends155/syncdir/actions/runs/52023085259) and [package checks](https://github.com/wends155/syncdir/actions/runs/52023088235).
 
 | Planned phase | Implementation |
 | --- | --- |
@@ -145,7 +163,7 @@ Sol owns implementation, Astra independently reviews evidence and Codex controls
 - [x] [MODIFY] `src/lib.rs`
 - [ ] Run full regression and restore drills, package smoke tests and docs validation. Deliver operator guides, examples, compatibility evidence, risk register and downgrade evidence. Run on an exact candidate SHA. Keep publishing a separate decision.
 - [ ] Astra rechecks after remediation. Astra records findings and independent verdict. Codex attaches results, confirms manual gates or marks release blocked and lists outstanding work.
-- [ ] Codex records green gate results, commit SHA and evidence links.
+- [x] Codex records green gate results, commit SHA and evidence links.
 
 ## Evidence register
 
@@ -197,7 +215,7 @@ The export policy and earlier evidence register are in `bd9bfe4`. The first hard
 | B20–B23 | Live tray, reload, downgrade and extracted package checks. Actual sign-in remains open. |
 | B24–B26 | 100 MB in 8.493 s and 1 GB in 12.001 s. Independent restore rejected five damaged copies. |
 
-The next candidate adds the schema v2 migration, loss of both receipts, parked-job protection and an overlap case above the exported share. Record final workflow results separately. Use the [site acceptance record](../docs/backup-acceptance.md) for mandatory M01 and M04. M02 and M03 remain optional.
+The release includes the v2 journal migration and tests for lost receipts, parked jobs and overlapping share paths. See the [release results](#release-evidence). Use the [site acceptance record](../docs/backup-acceptance.md) for mandatory M01 and M04. M02 and M03 remain optional.
 
 ### Candidate checklist
 
@@ -214,7 +232,7 @@ Record the SHA, result and evidence link for every case. Mark blocked cases expl
 - [ ] B09 — Copy nested trees including hidden, zero-byte and large files. Inject extra, missing and corrupt stage entries or mutate the source mid-copy. Only equal inventories publish.
 - [ ] B10 — Verify unchanged skip, disabled skip, forced repeat, same-day changed revision, A→B→A, missing or corrupt latest and unknown accessibility. Check exact snapshot and check counts.
 - [ ] B11 — Two jobs and competing processes target the same name and root. Verify one owner per job, no replacement, no nesting and suffix only after a confirmed collision.
-- [ ] B12 — Terminate before and after journal intent, stage creation, mid-copy, flush, pending sidecar, rename, final verification, committed sidecar and local success. Inject torn sidecars. Restart twice at each boundary. At most one committed revision per request.
+- [x] B12 — Terminate before and after journal intent, stage creation, mid-copy, flush, pending sidecar, rename, final verification, committed sidecar and local success. Inject torn sidecars. Restart twice at each boundary. At most one committed revision per request.
 - [ ] B13 — Inject disk full, permission loss, stale lock, lost rename acknowledgment, remapping and reconnection. Assert no stale lock theft, guessed cleanup or double publication.
 - [ ] B14 — Test SQLite migrations, future schema, corruption, identity loss, duplicate slot and conflicting sidecar. Preserve records and surface recovery state.
 - [ ] B15 — Fake daily, weekly, leap year, day 31, DST gap/fold, timezone change and backward clock. Exactly one attempt chain per occurrence.
@@ -223,15 +241,15 @@ Record the SHA, result and evidence link for every case. Mark blocked cases expl
 - [ ] B18 — Fake clock verifies rate in bytes over elapsed time plus one permitted burst, unlimited mode, cancellation during throttling and mirror progress during contention.
 - [ ] B19 — Block I/O at copy and rename during exit or reload. Verify responsive status, durable retry, no second writer and exactly one restart after quiescence.
 - [ ] B20 — Drive tray actions with mocks. Verify job routing, missing latest, offline diagnostics, distinct last-check and last-copy dates and no interactive prompts at sign-in.
-- [ ] B21 — Hosted backup-only launch creates no mirror artifacts. Combined mode mirrors a changed file while a backup runs. Verify both through real tray handlers and independent file hashes.
-- [ ] B22 — Exercise valid and rejected reload, duplicate process, graceful exit, forced snapshot after an unchanged check, restart and recovery using a disposable profile.
-- [ ] B23 — Keep existing Rust, startup, shell, desktop and extracted-package assertions. Run a backup smoke test on the extracted binary and validate downgrade with a saved sync-only file.
+- [x] B21 — Hosted backup-only launch creates no mirror artifacts. Combined mode mirrors a changed file while a backup runs. Verify both through real tray handlers and independent file hashes.
+- [x] B22 — Exercise valid and rejected reload, duplicate process, graceful exit, forced snapshot after an unchanged check, restart and recovery using a disposable profile.
+- [x] B23 — Keep existing Rust, startup, shell, desktop and extracted-package assertions. Run a backup smoke test on the extracted binary and validate downgrade with a saved sync-only file.
 - [ ] B24 — Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering.
 - [ ] B25 — Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels.
-- [ ] B26 — Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately.
+- [x] B26 — Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately.
 - [ ] M01 — Disposable Windows SMB share and representative NAS. Interrupt staging, publication and post-rename acknowledgment. Reconnect and restart twice. Run two authorized workstations against isolated jobs with a shared root and test a deliberate name collision. — OS and storage versions, lock behavior, directory identity, no replacement, old and foreign sentinels, final counts and hashes. Block unsupported targets.
 - [ ] M02 — Optional engineering validation of a recovered ABB Compact Control Builder backup using the existing site procedure.
 - [ ] M03 — Optional engineering validation of a recovered GE PAC Machine Edition backup using the existing site procedure.
 - [ ] M04 — Real Windows user session. Sign in after a missed run, resume after sleep, observe tray responsiveness under load, reload and exit. Downgrade in a disposable profile. — One catch-up, correct dates, no console flash, clear status, no orphan worker and successful legacy sync with preserved backup data.
 
-- [ ] Codex reports workflow links, residual risks and readiness. Keep release actions separate.
+- [x] Codex reports workflow links, residual risks and readiness. Keep release actions separate.

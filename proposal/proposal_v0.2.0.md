@@ -1,6 +1,12 @@
 # syncdir v0.2.0 proposal — Scheduled project backups and archival
 
-Historical requirements based on v0.1.15. See the [v0.2.0 guide](../docs/backups.md) for shipped behavior. Automatic ZIP archival and retention are deferred.
+**[v0.2.0](https://github.com/wends155/syncdir/releases/tag/v0.2.0) shipped on 2026-12-28** at `a69b351`. See the [operator guide](../docs/backups.md) for supported settings, the [release evidence](tasks_v0.2.0.md#release-evidence) for test results and the [remaining work](next_steps_v0.2.0.md#remaining-deployment-checks) for site acceptance.
+
+| Status | Scope |
+| --- | --- |
+| Released | Daily, weekly and monthly snapshots, catch-up, manual and forced copies, BLAKE3 verification, duplicate suppression and interruption recovery. Sync and backup jobs share one configuration file. |
+| Site validation open | Two-workstation SMB and NAS recovery, workstation sign-in and resume, rollback and throughput. ABB and GE application checks are optional and follow site procedures. |
+| Proposed | ZIP archival in v0.2.1 and retention in v0.2.2. The diagrams, full configuration and tray mockup below include future features. v0.2.0 leaves completed snapshots in place. |
 
 An engineer should be able to recover a complete, dated set of files from Windows Explorer even after the working copy changes. Scheduled backups preserve project revisions independently of real-time synchronization. Once a job has a healthy snapshot, **keep its latest verified copy uncompressed, regardless of age**.
 
@@ -98,10 +104,10 @@ These boundaries are provisional. Archive and retention modules belong to later 
 
 ### State, ownership and recovery
 
-- A proposed local `%APPDATA%\syncdir\backup_state.db` tracks attempts, successful checks, snapshots, next runs, pending retries and interrupted operations.
-- Destination metadata under `.syncdir` keeps engineering folders clean and supports rebuilding history after workstation replacement. Record schema version, stable job and snapshot identities, scheduled and actual times, status, file counts, relative paths, sizes, hashes, timestamps and empty directories.
+- Keep settings in `%APPDATA%\syncdir\config.toml`. Version 0.2.0 stores its v2 journal in `%LOCALAPPDATA%\syncdir\backup_state.db` and publication receipts in `%LOCALAPPDATA%\syncdir\backup-intents`. Preserve both when investigating interruptions.
+- Destination metadata under `.syncdir` keeps engineering folders clean and records committed snapshots. Automated catalog reconstruction is proposed for v0.2.2. Record schema version, stable job and snapshot identities, scheduled and actual times, status, file counts, relative paths, sizes, hashes, timestamps and empty directories.
 - Keep the job ID stable when renaming a display label. Record a persistent owner identity and acquire a destination-side lock before publishing, archiving or pruning. Suspend destructive work if ownership, lock state or catalog integrity is uncertain.
-- After an outage, consolidate missed schedules into one proposed catch-up snapshot. Use the actual copy date for the folder and retain the original due time in history. A December 26 job completed on December 28 produces `SAGMill_12_28_2026`. The next regular run remains January 26.
+- After an outage, consolidate missed schedules into one catch-up check. Use the actual copy date for the folder and retain the original due time in history. A December 26 job completed on December 28 produces `SAGMill_12_28_2026`. The next regular run remains January 26.
 
 ## 3. Proposed configuration
 
@@ -122,7 +128,7 @@ time = "22:00"
 
 ### Full v0.2.x example
 
-The following example includes future archival and retention options. Archival is disabled unless explicitly enabled. Concurrency, retry timing, idle threshold and compression level are suggested defaults.
+**Do not paste this full example into v0.2.0.** Use the [supported backup tables](../docs/backups.md#backup-tables). The idle threshold, archival and retention settings below are proposals. Archival is disabled unless explicitly enabled. Concurrency, retry timing, idle threshold and compression level are suggested defaults.
 
 ```toml
 [backup_settings]
@@ -243,6 +249,8 @@ Only eligible historical revisions may enter archival or retention. For example,
 
 ### Archival and retention
 
+An unchanged check never creates a replacement revision. Even after six months without changes, keep the latest healthy snapshot for each job uncompressed.
+
 For eligible snapshots strictly older than the configured threshold, check available space and write one temporary Deflate ZIP per snapshot with ZIP64 support. Reopen, decompress and compare every entry against the manifest, including paths, file counts, sizes, hashes and empty directories. Publish under `Archive\{year}`, confirm readability and verify the original has not changed before automatic removal. If removal fails, retain both copies and report the conflict.
 
 Automatic archival yields to user activity and higher-priority work at safe boundaries. Manual archival can bypass the idle wait. Neither mode bypasses verification. Keep the latest snapshot accessible even when a workstation never becomes idle.
@@ -288,9 +296,9 @@ syncdir
 
 | Version | Scope | Release acceptance |
 |---|---|---|
-| **v0.2.0** | Independent backup mode, compatible configuration, scheduling, missed runs, full snapshots, fingerprints, manifests, locking, retry and recovery, naming, bandwidth management, basic tray controls and documentation | Verify creation, deduplication, interrupted operations, existing sync behavior and verified file recovery. No automated historical deletion. |
-| **v0.2.1** | Opt-in idle and manual ZIP archival, calendar threshold, ZIP64, archive verification, safe original removal, latest-copy protection and archive shortcuts | Demonstrate safe recovery from corruption, disconnects, interruption and insufficient storage. Verify extracted files against the manifest. |
-| **v0.2.2** | Retention, catalog recovery, integrity audits, history, storage reporting and advanced tray diagnostics | Prove that retention preserves unrelated files and the latest healthy uncompressed snapshot. |
+| **v0.2.0 · released** | Independent backup mode, compatible configuration, scheduling, missed runs, full snapshots, fingerprints, manifests, locking, retry and recovery, naming, bandwidth management, basic tray controls and documentation | Verify creation, deduplication, interrupted operations, existing sync behavior and verified file recovery. No automated historical deletion. |
+| **v0.2.1 · proposed** | Opt-in idle and manual ZIP archival, calendar threshold, ZIP64, archive verification, safe original removal, latest-copy protection and archive shortcuts | Demonstrate safe recovery from corruption, disconnects, interruption and insufficient storage. Verify extracted files against the manifest. |
+| **v0.2.2 · proposed** | Retention, catalog recovery, integrity audits, history, storage reporting and advanced tray diagnostics | Prove that retention preserves unrelated files and the latest healthy uncompressed snapshot. |
 
 Future candidates for v0.3.0 include Windows VSS, vendor-supported exports, application-aware backups, a restore wizard, multiple destinations per job, deduplication and advanced recovery auditing.
 
