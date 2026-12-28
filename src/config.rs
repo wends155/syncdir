@@ -1089,8 +1089,7 @@ pub fn system_root() -> PathBuf {
 
 pub(crate) fn preprocess_config_toml(content: &str) -> String {
     let mut output = String::with_capacity(content.len());
-    let mut root = true;
-    let mut backup = false;
+    let mut table = ConfigTable::Root;
     let mut value = TomlValueContext::default();
 
     for line in content.split_inclusive('\n') {
@@ -1099,10 +1098,9 @@ pub(crate) fn preprocess_config_toml(content: &str) -> String {
             let trimmed = line.trim_start();
             value.path = LegacyPath::None;
             if trimmed.starts_with('[') {
-                root = false;
                 // Let TOML interpret quoted table names, whitespace, and comments.
                 // An exact [[backups]] header creates a single empty array element.
-                backup = toml::from_str::<toml::Table>(trimmed)
+                let is_job = toml::from_str::<toml::Table>(trimmed)
                     .ok()
                     .and_then(|mut table| table.remove("backups"))
                     .is_some_and(|item| {
@@ -1110,11 +1108,16 @@ pub(crate) fn preprocess_config_toml(content: &str) -> String {
                             matches!(jobs.as_slice(), [toml::Value::Table(job)] if job.is_empty())
                         })
                     });
+                table = if is_job {
+                    ConfigTable::Backup
+                } else {
+                    ConfigTable::Other
+                };
                 output.push_str(line);
                 continue;
             }
             if let Some((key, rhs)) = line.split_once('=') {
-                value.path = legacy_path_key(key.trim(), root, backup);
+                value.path = legacy_path_key(table, key.trim(), rhs.trim_start());
                 if value.path != LegacyPath::None {
                     output.push_str(key);
                     output.push('=');
@@ -1127,6 +1130,13 @@ pub(crate) fn preprocess_config_toml(content: &str) -> String {
     output
 }
 
+#[derive(Clone, Copy)]
+enum ConfigTable {
+    Root,
+    Backup,
+    Other,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum LegacyPath {
     #[default]
@@ -1135,11 +1145,12 @@ enum LegacyPath {
     Array,
 }
 
-fn legacy_path_key(key: &str, root: bool, backup: bool) -> LegacyPath {
+fn legacy_path_key(table: ConfigTable, key: &str, rhs: &str) -> LegacyPath {
     let quoted;
     let key = if key.starts_with(['"', '\'']) {
         quoted = toml::from_str::<toml::Table>(&format!("{key} = false")).ok();
-        let Some((key, toml::Value::Boolean(_))) = quoted.as_ref().and_then(|table| table.iter().next())
+        let Some((key, toml::Value::Boolean(_))) =
+            quoted.as_ref().and_then(|table| table.iter().next())
         else {
             return LegacyPath::None;
         };
@@ -1147,11 +1158,14 @@ fn legacy_path_key(key: &str, root: bool, backup: bool) -> LegacyPath {
     } else {
         key
     };
-    match key {
-        "source_dir" if root || backup => LegacyPath::Single,
-        "destination_dir" if backup => LegacyPath::Single,
-        "dest_dir" if root => LegacyPath::Single,
-        "dest_dirs" if root => LegacyPath::Array,
+    match (table, key) {
+        (ConfigTable::Root, "source_dir" | "dest_dir")
+        | (ConfigTable::Backup, "source_dir" | "destination_dir")
+            if rhs.starts_with('"') =>
+        {
+            LegacyPath::Single
+        }
+        (ConfigTable::Root, "dest_dirs") if rhs.starts_with('[') => LegacyPath::Array,
         _ => LegacyPath::None,
     }
 }
@@ -1231,7 +1245,10 @@ fn toml_string_end(text: &str, quote: char, multiline: bool) -> Option<usize> {
             if !multiline {
                 return Some(index + 1);
             }
-            let count = text[index..].bytes().take_while(|&b| b == quote as u8).count();
+            let count = text[index..]
+                .bytes()
+                .take_while(|&b| b == quote as u8)
+                .count();
             if count >= 3 {
                 return Some(index + count);
             }
@@ -1837,14 +1854,17 @@ mod tests {
                 "E:\next", # ]
             ]
         "#;
-        let processed = preprocess_config_toml(input);
-        assert!(processed.contains(r#"# ] "comment\unchanged""#));
-        let values: toml::Table = toml::from_str(&processed).unwrap();
-        assert_eq!(values["source_dir"].as_str(), Some(r"C:\export"));
-        let paths = values["dest_dirs"].as_array().unwrap();
-        assert_eq!(paths[0].as_str(), Some(r#"D:\Backup]"copy"#));
-        assert_eq!(paths[1].as_str(), Some(r"\\server\share\backup"));
-        assert_eq!(paths[2].as_str(), Some(r"E:\next"));
+        let comment = r#"# ] "comment\unchanged""#;
+        for input in [input.to_owned(), input.replace(comment, "")] {
+            let processed = preprocess_config_toml(&input);
+            assert_eq!(processed.contains(comment), input.contains(comment));
+            let values: toml::Table = toml::from_str(&processed).unwrap();
+            assert_eq!(values["source_dir"].as_str(), Some(r"C:\export"));
+            let paths = values["dest_dirs"].as_array().unwrap();
+            assert_eq!(paths[0].as_str(), Some(r#"D:\Backup]"copy"#));
+            assert_eq!(paths[1].as_str(), Some(r"\\server\share\backup"));
+            assert_eq!(paths[2].as_str(), Some(r"E:\next"));
+        }
     }
 
     #[test]
@@ -1861,7 +1881,10 @@ mod tests {
         assert_eq!(mirror.resolved_dest_dirs(), [dest, extra]);
 
         let projected = TargetSyncConfig::try_from_config(&mirror).unwrap();
-        assert_eq!(projected, TargetSyncConfig::builder(source, dest).build().unwrap());
+        assert_eq!(
+            projected,
+            TargetSyncConfig::builder(source, dest).build().unwrap()
+        );
         assert_eq!(projected.block_size_bytes(), 1_048_576);
         assert_eq!(projected.block_sync_threshold_bytes(), 10_485_760);
         assert_eq!(projected.debounce_seconds(), 3);

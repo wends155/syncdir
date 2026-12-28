@@ -89,13 +89,14 @@ fn decode<T: serde::de::DeserializeOwned>(
             Some(path) => format!("{section}.{path}"),
             None => section.into(),
         };
-        for (prefix, kind) in [("missing field `", "Missing"), ("unknown field `", "Unknown")] {
+        for (prefix, kind) in [
+            ("missing field `", "Missing"),
+            ("unknown field `", "Unknown"),
+        ] {
             if let Some(tail) = message.strip_prefix(prefix) {
-                let field = tail
-                    .split_once('`')
-                    .filter(|(field, rest)| {
-                        field_name(field) && (rest.is_empty() || rest.starts_with(", expected "))
-                    });
+                let field = tail.split_once('`').filter(|(field, rest)| {
+                    field_name(field) && (rest.is_empty() || rest.starts_with(", expected "))
+                });
                 return SyncError::config(match field {
                     Some((field, _)) => format!("{kind} field {location}.{field}"),
                     None => format!("{kind} field in {location}"),
@@ -419,7 +420,9 @@ impl Job {
             ));
         }
         if !absolute(&self.destination_dir) {
-            return Err(SyncError::validation("backups.destination_dir must be absolute"));
+            return Err(SyncError::validation(
+                "backups.destination_dir must be absolute",
+            ));
         }
         Ok(())
     }
@@ -437,7 +440,12 @@ impl Schedule {
             "weekly" | "daily" if self.day_of_month.is_some() => {
                 Some("backups.schedule.day_of_month is only allowed for monthly schedules")
             }
-            "weekly" if self.day_of_week.as_deref().and_then(|d| d.parse::<chrono::Weekday>().ok()).is_none() => {
+            "weekly"
+                if self
+                    .day_of_week
+                    .as_deref()
+                    .is_none_or(|d| d.parse::<chrono::Weekday>().is_err()) =>
+            {
                 Some("backups.schedule.day_of_week must be a weekday for weekly schedules")
             }
             "daily" if self.day_of_week.is_some() => {
@@ -449,10 +457,14 @@ impl Schedule {
         if let Some(message) = invalid {
             return Err(SyncError::validation(message));
         }
-        if !matches!(self.time.as_bytes(), [b'0'..=b'9', b'0'..=b'9', b':', b'0'..=b'9', b'0'..=b'9'])
-            || chrono::NaiveTime::parse_from_str(&self.time, "%H:%M").is_err()
+        if !matches!(
+            self.time.as_bytes(),
+            [b'0'..=b'9', b'0'..=b'9', b':', b'0'..=b'9', b'0'..=b'9']
+        ) || chrono::NaiveTime::parse_from_str(&self.time, "%H:%M").is_err()
         {
-            return Err(SyncError::validation("backups.schedule.time must be HH:MM in 24-hour time"));
+            return Err(SyncError::validation(
+                "backups.schedule.time must be HH:MM in 24-hour time",
+            ));
         }
         Ok(())
     }
