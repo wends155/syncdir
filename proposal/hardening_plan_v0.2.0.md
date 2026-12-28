@@ -1,6 +1,8 @@
 # Hardening scheduled backups after v0.2.0
 
-**Proposed work.** Start from [v0.2.0 at a69b351](https://github.com/wends155/syncdir/tree/a69b351510b88d28fb3f4e9fde84a06375502a46) for comparison. Implement against the current integration branch after recording its SHA. Preserve existing public APIs, mirror-only settings, combined and backup-only configurations, committed snapshots and v2 journal recovery. Keep automatic ZIP creation, pruning, vendor imports and release publication outside this work.
+**Execution record.** See the [candidate evidence](tasks_v0.2.0.md#h5-hosted-verification) for the tested revision and [open checks](tasks_v0.2.0.md#site-acceptance) for deployment. The following plan preserves the original gates.
+
+**Scope.** Start from [v0.2.0 at a69b351](https://github.com/wends155/syncdir/tree/a69b351510b88d28fb3f4e9fde84a06375502a46) for comparison. Implement against the current integration branch after recording its SHA. Preserve existing public APIs, mirror-only settings, combined and backup-only configurations, committed snapshots and v2 journal recovery. Keep automatic ZIP creation, pruning, vendor imports and release publication outside this work.
 
 The earlier assessment counted passing workflows as evidence for scenarios they did not exercise. It also treated planned filenames as outstanding features and missed differences between the design and implementation. The [task register](tasks_v0.2.0.md) now owns status. Use this plan for execution order. A case can be partially covered, blocked by equipment, or affected by an actual defect. Establish which applies before changing behavior.
 

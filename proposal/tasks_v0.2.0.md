@@ -4,7 +4,7 @@
 
 ## Current status
 
-The scheduled backup feature shipped in v0.2.0. Of 26 acceptance cases, 13 have sufficient evidence and 13 still need verification. The checklist separates delivered functionality from the evidence needed to close each acceptance case. An open case can have passing tests for part of its scope.
+The published v0.2.0 remains unchanged. The [hardening candidate](#h5-hosted-verification) has evidence for **21 of 26** cases. B06 and B11 need physical storage tests, B16 and B20 need a real user session, and B24 needs comparable performance measurements. The hosted checks cover only part of those five cases.
 
 - **Engineering** — Review the unchecked [B cases](#candidate-checklist). Each lists what the existing tests exercise and what still needs proof.
 - **Site owner** — Complete M01 and M04 and measure transfer times on the intended shares. Record each result in the [site acceptance record](../docs/backup-acceptance.md).
@@ -48,7 +48,47 @@ The index below supplements the objective and phase maps. Each row identifies an
 | B25 | Configuration examples | documented_jobs_load_in_both_modes | H4 |
 | B26 | Committed metadata | Test-OfflineRestore and five damaged copies | H5 |
 
-Astra flagged early worker creation before ownership transfer in SyncDaemon startup (P5), destination initialization before remap checks (B06), and latest-folder changes during the final rescan (B10). These require focused regressions even though adjacent scenarios passed. D01–D06 below map the remaining design decisions to the same cases.
+Astra flagged early worker creation before ownership transfer in SyncDaemon startup (P5), destination initialization before remap checks (B06), and latest-folder changes during the final rescan (B10). The candidate adds focused regressions for all three. The [pre-fix Windows run](https://github.com/wends155/syncdir/actions/runs/52259599199) reproduced two failures in startup cleanup and mirror isolation. The original baseline passed 350 standard tests plus the separate SMB and storage probes.
+
+### Implementation and review
+
+| Phase | Changes and review evidence |
+| --- | --- |
+| H1 | Sol implemented inventory and startup fixes. Codex integrated publication and mirror safeguards. The regressions in [storage tests](../src/backup/snapshot/storage_tests.rs) reject remaps before metadata creation, stage substitution, replaced grouping folders and changed latest content. Astra identified the disconnected local export case. Combined mirrors now pause on unresolved protected shares, even if the target is fixed-local. |
+| H2 | Sol and Codex covered legacy settings and rejection diagnostics. Codex added scheduler and queue tests. Astra identified the quoted-key escape regression. `quoted_path_keys_keep_valid_unicode_escapes` reproduced the changed path on both mirror and backup keys before the fixes. |
+| H3 | Sol and Codex split tray handling and storage identity checks. Astra reviewed alias history, replacement detection and recovery priority. The [tray tests](../src/tray/backups/tests.rs) cover stale results, cancellation and per-job acknowledgments. Two stalled jobs can occupy both probe workers, delaying other checks. |
+| H4 | Codex added measurements, example coverage and operator guidance. Astra identified outcome classification and log line-ending issues. A captured-log test showed an ordinary failure misreported during shutdown. The controller now uses the same decision for metrics and persistence. The [earlier desktop run](https://github.com/wends155/syncdir/actions/runs/52407133990) timed out counting unchanged checks. The [rerun](https://github.com/wends155/syncdir/actions/runs/52407732528) passed after the reader accepted both LF and CRLF. |
+| H5 | Astra reviewed the two high-priority fixes, then checked changes through `30d6ea9`. Codex pinned the queue test clock and added tests for enumeration order and aged locks in `496f57e`. Codex verified the candidate and reconciled the register. |
+
+### H5 hosted verification
+
+The three Windows workflows tested [496f57e](https://github.com/wends155/syncdir/commit/496f57e934ff28c34bb545a2e20fe607019fa10b) on `hardening/scheduled-backups`. The preview still reports 0.2.0. Identify it by commit and digest. The published release is recorded [separately](#release-evidence).
+
+| Check | Candidate evidence |
+| --- | --- |
+| [Windows CI](https://github.com/wends155/syncdir/actions/runs/52408715312) | 389 standard tests passed, up from 350 at H0. Formatting, Clippy, Rustdoc, debug and release builds, startup and CLI passed. The [SMB 3.1.1 loopback fixture](https://github.com/wends155/syncdir/actions/runs/52408715312/artifacts/18098246852) passed with cleanup confirmed. The storage probe ran separately. Registry mutation remained skipped. |
+| [Desktop](https://github.com/wends155/syncdir/actions/runs/52408718450) | All ten backup checks passed on Windows 10.0.26100.0. The test interrupted staging, recovered the same operation, verified mirror content in 1,097 ms and checked P5 teardown. B26 recovered a suffixed revision without the local journal and rejected five damaged copies. The saved v0.1.15 sync-only configuration worked after downgrade and preserved the journal and history. |
+| [Package](https://github.com/wends155/syncdir/actions/runs/52408721768) | Downloaded and checked both artifact digests and the ZIP checksum. The ZIP contains only the GUI executable, README and license. The text matched the checkout after newline normalization. The executable matched the extracted-package smoke report. The desktop job built its executable independently. |
+| B25 | Checked 162 local Markdown links and anchors, TOML block syntax and nine rendered Mermaid diagrams. Verified 17 operator strings in the packaged binary and CLI output from cmd.exe, Windows PowerShell and PowerShell 7. Presence of a menu string does not establish interactive behavior. |
+| Supplemental tests | The isolated portable harness passed 71 backup tests serially and in parallel and 49 configuration tests in a separate run. A prior parallel run saw a transient lock on reopening the journal. An overlapping rebuild also interrupted a child-process test. Neither repeated on the final standalone runs. Native Windows results govern platform behavior. |
+
+| Measurement | H0 baseline | Candidate |
+| --- | ---: | ---: |
+| 1,000 files totaling 100 MB, 600 MB logical I/O | 9.332 s | 31.563 s |
+| One 1 GB file, 6 GB logical I/O | 10.460 s | 20.167 s |
+| Aggregate sampled CPU | 4.6875 s | 7.125 s |
+| Sampled peak working set | 9,146,368 bytes | 9,166,848 bytes |
+| Desktop 8 MiB retry fixture, concurrent mirror delay | 1,100 ms | 1,097 ms |
+
+The separate 16 Mbps SMB loopback retry took 21,697 ms from staging to verification, with 1,110 ms concurrent mirror delay. H0 took 23,218 ms and 1,115 ms respectively.
+
+The candidate’s local storage times were substantially higher. The [preceding run on 30d6ea9](https://github.com/wends155/syncdir/actions/runs/52408407805) measured 9.858 s and 11.305 s with identical production code. Only tests changed between these commits. These are individual runs on different hosted machines. They do not establish a speedup, a regression or the time required on a production share.
+
+- [Package ZIP](https://github.com/wends155/syncdir/actions/runs/52408721768/artifacts/18097941042) SHA-256 `49bad4b157b6063976002ed703ac7b58740171fe8fb66797bf369834bf46b852`
+- [Packaged executable smoke report](https://github.com/wends155/syncdir/actions/runs/52408721768/artifacts/18098315938) · executable SHA-256 `5a919b9b3a8ebb4838c0921e76d1396e0a15b7c4c2f4b3fd6cde907cd47c5517`
+- [Desktop evidence](https://github.com/wends155/syncdir/actions/runs/52408718450/artifacts/18097072194) · desktop executable SHA-256 `b2c908c37dec6da29e7d42754e59b2315efa0dc785621308aa1ddf0851f6dae7`
+
+**Deployment limits.** A path can still change between the last identity check and rename. Keep destination writers trusted and separate. Repeated scans cannot detect a server silently omitting the same entries on every pass. Compare a restored copy to an independent inventory. Stop on conflicting receipts or unexpected folder identities and preserve the journal, receipts and prior snapshots. See the [rollback procedure](../TROUBLESHOOTING.md#scheduled-backups).
 
 ## Objectives
 
@@ -77,76 +117,69 @@ The [original checklist at 32d884c](https://github.com/wends155/syncdir/blob/32d
 
 ### Integration follow-up
 
-- [ ] P5 — Confirm that a failure after the first worker starts in combined mode releases its locks and stops the worker. Link an existing teardown test or add a regression if needed.
+- [x] P5 — `failed_second_target_start_joins_first_worker_before_returning` verifies teardown. The desktop harness locks the existing journal, observes mirror shutdown before the startup error, checks the original journal and inventories, then starts exactly one replacement and verifies a mirror update and forced snapshot.
 
 ## Design differences
 
-These six decisions supplement the B cases. They do not count as six failed tests. Close each with a tested fix or a documented decision, rationale, impact and reviewer. Cross-reference shared evidence once.
+Codex owns the following decisions. Astra independently reviewed the implementation risks described above. A design decision can be settled while its physical acceptance case is still open.
 
-- [ ] D01 · High · B20 — [Tray refresh](../src/tray/backups.rs) enables Open Latest Backup from the [recorded path](../src/backup/manager.rs). Verify availability off the UI thread and recheck the selected revision before opening.
-- [ ] D02 · Medium · B20 — Retry, blocked and recovery messages lack a distinct offline state. Distinguish confirmed disconnection from access denial and uncertain publication.
-- [ ] D03 · Medium · B15/B16 — The [journal](../src/backup/manager/journal.rs) persists civil time, UTC and offset. Decide whether a named Windows time zone is needed after testing changes of zone and restart.
-- [ ] D04 · Medium · B24 — Request and attempt logs lack consistent scan duration, transferred bytes and queue depth. Define safe counters and validate captured logs.
-- [ ] D05 · Low · B24 — The Windows storage probe replaced the proposed Criterion target. Document which questions it answers and decide whether isolated benchmarks are needed.
-- [ ] D06 · Low · B18/B25 — The limiter permits a 250 ms burst. Document that allowance and verify the operator example against the actual limiter.
+- [x] D01 · B20 — [Folder probes](../src/tray/backups/folders.rs) run off the tray thread. `opening_requires_a_current_revision_and_a_live_tray_after_the_probe` rejects late responses. The manager checks identity and matching local evidence before opening. Disabled shortcuts do not erase history.
+- [x] D02 · B20 — `disconnected_access_denied_and_unknown_errors_remain_distinct` separates network loss, access denial and unknown failures. `status_preserves_history_and_recovery_priority` keeps the recovery warning visible.
+- [x] D03 · B15/B16 — Keep the v2 civil time, UTC instant and offset. The schedule follows the machine’s current local rules. A named zone would pin future events to a location the user never selected. `civil_slot_survives_changed_zone_restart_and_calendar_edits` covers two zones with equal winter offsets, later divergence, retry, restart and parked work. No migration is needed.
+- [x] D04 · B24 — [Attempt fields](../docs/backups.md#checking-a-run-in-a-hardening-build) distinguish worker traffic from durable success. The 3-byte fixture measures 15 bytes read and 3 written on creation, then 12 and 0 on an unchanged check. `captured_attempt_metrics_match_controller_outcomes_without_sensitive_paths` checks six outcomes, retry count, queue depth and redaction. Ordinary diagnostic logs can still contain paths.
+- [x] D05 · B24 — Keep the hosted probe for end-to-end local elapsed time, aggregate CPU, sampled working set and logical I/O. These figures do not isolate an algorithm or predict share performance. Add Criterion only if a reproducible bottleneck needs a separate measurement.
+- [x] D06 · B18/B25 — `repeating_bursts_never_exceed_elapsed_budget_plus_one_allowance` tests the [guide](../docs/backups.md) calculation. At 8 decimal Mbps, a 250 ms allowance equals 250,000 bytes. Short observations can include an in-flight chunk.
 
 ## Candidate checklist
 
-Checked cases have supporting evidence for the listed scope. For open cases, the second line identifies the remaining work.
+Checked cases have supporting evidence for the listed scope. Open cases identify the remaining work.
 
 ### Configuration
 
-- [ ] B01 — Parse existing template, archived legacy fixtures, single and multiple destinations and quoted UNC paths. Compare effective sync settings and builders with v0.1.15.
-  - Archived template and UNC settings match the legacy loader in `archived_template_and_multiple_destinations_preserve_mirror_settings`.
-  - **Remaining** — Compare builder outputs directly with the v0.1.15 baseline.
+- [x] B01 — Parse existing template, archived legacy fixtures, single and multiple destinations and quoted UNC paths. Compare effective sync settings and builders with v0.1.15.
+  - `legacy_builder_defaults_and_target_projection_match_v0_1_15` compares builder projections against the historical values at `5f29a87`. The archived template and multiple-destination tests cover the loader.
 
-- [ ] B02 — Parse the combined example, backup-only subset, two jobs and disabled jobs. Verify exact path strings, defaults, table ownership and no automatic file rewrite.
-  - The configuration and guide tests load all modes and multiple jobs and check file preservation.
-  - **Remaining** — Assert exact resolved defaults, paths and table ownership with enabled and disabled jobs together.
+- [x] B02 — Parse the combined example, backup-only subset, two jobs and disabled jobs. Verify exact path strings, defaults, table ownership and no automatic file rewrite.
+  - `combined_and_backup_only_preserve_paths_defaults_and_table_ownership` compares exact values for enabled and disabled jobs and verifies byte-for-byte preservation.
 
-- [ ] B03 — Reject partial sync, invalid job IDs, unknown backup fields, conflicting schedule selectors, zero active modes, unsupported limits and future policies. Return field-specific errors without dumping TOML.
-  - The negative configuration matrix checks rejection with `is_err()`.
-  - **Remaining** — Assert field names and redaction, including conflicting schedule selectors and unknown job keys.
+- [x] B03 — Reject partial sync, invalid job IDs, unknown backup fields, conflicting schedule selectors, zero active modes, unsupported limits and future policies. Return field-specific errors without dumping TOML.
+  - `rejected_configuration_names_fields_without_echoing_values` checks fields and a redaction sentinel. The typo matrix rejects unknown backup-prefixed tables in combined mode.
 
 - [x] B04 — Reject invalid reload without worker restart. Missing config creates a template exactly once. Concurrent first-run creation cannot overwrite another writer.
   - The concurrent first-launch and template tests cover exclusive creation. The desktop harness checks rejected reloads.
 
 ### Inventory and paths
 
-- [ ] B05 — Property-test templates, Unicode, reserved names, separators, case aliases, bad tokens, maximum lengths, date boundaries and suffix allocation. No expansion escapes its root.
-  - UTF-16 length sweeps, reserved tokens and collision tests cover individual boundaries.
-  - **Remaining** — Exercise generated combinations of tokens, date boundaries, case aliases and suffixes and assert containment.
+- [x] B05 — Property-test templates, Unicode, reserved names, separators, case aliases, bad tokens, maximum lengths, date boundaries and suffix allocation. No expansion escapes its root.
+  - `generated_templates_and_suffixes_stay_below_the_destination` checks containment, dates, case collisions and suffixes. UTF-16 sweeps and reserved-name tests cover component limits.
 
 - [ ] B06 — Exercise mapped drive and UNC equivalence, nested paths, aliases after reconnect, inaccessible ancestors, swapped junctions, hard links and streams. Prove no unsafe write.
-  - Mapped-root checks, junction swaps, hard links and streams have fixtures.
-  - **Remaining** — Verify reconnects with inaccessible ancestors and equivalent paths on the target storage under M01.
+  - Remap, inaccessible ancestor, same-computer unavailable UNC, junction, hard-link and stream fixtures exercise local fences.
+  - **Remaining** — Verify redirected and inaccessible aliases on both intended storage types after reconnect under M01.
 
 - [x] B07 — Shuffle enumeration, change timestamps only, rename files and directories, add empty folders, edit bytes at fixed length and time. Verify deterministic manifest round-trip and content sensitivity.
-  - The deterministic manifest test reverses creation order, round-trips the manifest and changes timestamps, names, directories and bytes.
+  - `manifest_is_deterministic_and_sensitive_to_tree_and_payload_changes` checks all six permutations of three entries through manifest normalization, round-trips the digest and distinguishes payload changes from timestamp changes.
 
-- [ ] B08 — Missing, locked, changing, empty, truncated and unreadable trees fail safely. Verify warning threshold just below, at and above the boundary.
-  - The suite exercises locked files, empty input, mutation and the 50% warning boundary.
-  - **Remaining** — Show that partial enumeration or access denial inside a nested source cannot publish a truncated tree.
+- [x] B08 — Missing, locked, changing, empty, truncated and unreadable trees fail safely. Verify warning threshold just below, at and above the boundary.
+  - `nested_inventory_error_and_truncated_scan_cannot_publish` injects nested denial and truncation. The warning boundary, locked-file and mutation tests cover the remaining cases.
 
-- [ ] B09 — Copy nested trees including hidden, zero-byte and large files. Inject extra, missing and corrupt stage entries or mutate the source mid-copy. Only equal inventories publish.
-  - Stage mutation tests cover missing, extra and corrupt entries. Fixtures include zero-byte files and the large storage probe.
-  - **Remaining** — Exercise the Windows hidden attribute explicitly. A leading dot alone does not set that attribute.
+- [x] B09 — Copy nested trees including hidden, zero-byte and large files. Inject extra, missing and corrupt stage entries or mutate the source mid-copy. Only equal inventories publish.
+  - `independent_inventory_matches_nested_hidden_and_empty_payloads` includes the Windows hidden attribute. Stage mutation tests cover missing, extra and changed entries. The storage probe supplies the large file.
 
-- [ ] B10 — Verify unchanged skip, disabled skip, forced repeat, same-day changed revision, A→B→A, missing or corrupt latest and unknown accessibility. Check exact snapshot and check counts.
-  - Snapshot tests cover force, healing, A→B→A, disabled skip and stale history.
-  - **Remaining** — Assert exact check and snapshot counts when access to the latest revision is indeterminate.
+- [x] B10 — Verify unchanged skip, disabled skip, forced repeat, same-day changed revision, A→B→A, missing or corrupt latest and unknown accessibility. Check exact snapshot and check counts.
+  - `locked_latest_retries_without_recording_a_check_or_an_extra_copy` holds a Windows file lock, checks one completion and one copy with a pending retry, then two completions and one copy after restart. Snapshot tests cover force, healing, A→B→A and disabled skip.
 
 ### Publication and recovery
 
 - [ ] B11 — Two jobs and competing processes target the same name and root. Verify one owner per job, no replacement, no nesting and suffix only after a confirmed collision.
-  - Loopback tests cover ownership, exclusive locks and no-replace behavior. Late collision tests cover suffix selection.
-  - **Remaining** — Complete the same-name race between workstations and verify both inventories under M01.
+  - `simultaneous_writers_keep_one_owner_and_publish_distinct_folders` exercises writers locally. Loopback SMB checks process exclusion and late collision tests guard suffix allocation.
+  - **Remaining** — Repeat the same-name race from two physical workstations and verify both inventories under M01.
 
 - [x] B12 — Terminate before and after journal intent, stage creation, mid-copy, flush, pending sidecar, rename, final verification, committed sidecar and local success. Inject torn sidecars. Restart twice at each boundary. At most one committed revision per request.
   - `journal_and_publication_crash_matrix` exercises interrupted publication and two restarts. Receipt damage has separate tests.
 
 - [x] B13 — Inject disk full, permission loss, stale lock, lost rename acknowledgment, remapping and reconnection. Assert no stale lock theft, guessed cleanup or double publication.
-  - Storage fault tests inject write and permission failures and lock loss. Remap, lost acknowledgement and loopback reconnect have recovery tests.
+  - Storage faults include permission and write failures, remaps and lost acknowledgments. `an_old_lock_file_cannot_be_stolen_and_is_reused_after_release` verifies live exclusion despite an old timestamp and preserves owner evidence after release.
 
 - [x] B14 — Test SQLite migrations, future schema, corruption, identity loss, duplicate slot and conflicting sidecar. Preserve records and surface recovery state.
   - Journal tests cover v1 migration, future schemas, damaged state, lost identity and repeated slot insertion. Storage tests fence conflicting ownership evidence.
@@ -157,12 +190,11 @@ Checked cases have supporting evidence for the listed scope. For open cases, the
   - Calendar tests cover leap February and March 31, weekly rollback, DST gaps and folds and timezone changes.
 
 - [ ] B16 — Test first enable, long outage, December catch-up, sleep/resume, restart during retry and schedule edits. No historical date fabrication or repeated catch-up.
-  - The overdue-slot test drives a real snapshot across a 30-day outage and restart. Disabled periods and changed jobs have tests.
-  - **Remaining** — Verify actual sleep and resume under M04 and record a dated December catch-up across a schedule edit.
+  - `december_outage_publishes_once_on_resume_date_and_preserves_january_slot` runs the controller with a fixed clock. It checks a December 28 directory for December 26, one slot and completion after restart, and January 26 next due. The schedule-edit fixture separately parks a retry.
+  - **Remaining** — Observe actual sign-in and sleep/resume under M04.
 
-- [ ] B17 — Race manual, scheduled, forced and all-job requests. Check queue overflow, fairness, immutable force intent and job isolation when one target is offline.
-  - Queue capacity, force persistence and offline fairness have manager tests.
-  - **Remaining** — Exercise Back Up All Now racing individual forced and scheduled requests at capacity.
+- [x] B17 — Race manual, scheduled, forced and all-job requests. Check queue overflow, fairness, immutable force intent and job isolation when one target is offline.
+  - `bulk_and_force_compete_for_last_manual_slot_without_losing_due_work` races individual, forced and batch submissions with due work, verifies rejections, restarts, compares every healthy operation ID to completions and leaves only the offline retry. The tray feedback tests check per-job rejection visibility.
 
 - [x] B18 — Fake clock verifies rate in bytes over elapsed time plus one permitted burst, unlimited mode, cancellation during throttling and mirror progress during contention.
   - Limiter tests use controlled instants and verify burst and unlimited behavior. Blocked shutdown covers throttling. The desktop harness checks mirror progress.
@@ -173,8 +205,8 @@ Checked cases have supporting evidence for the listed scope. For open cases, the
 ### Windows integration
 
 - [ ] B20 — Drive tray actions with mocks. Verify job routing, missing latest, offline diagnostics, distinct last-check and last-copy dates and no interactive prompts at sign-in.
-  - The desktop harness drives tray commands and observes files, reload and exit.
-  - **Remaining** — Check unavailable latest and offline actions, distinct check and copy dates and sign-in prompts under M04.
+  - The [tray tests](../src/tray/backups/tests.rs) check job routing, disabled actions and stale acknowledgments. Manager tests cover missing, remapped and legacy folders and distinct last-check and copy dates. Desktop automation drives requests, reload and exit.
+  - **Remaining** — Under M04, verify prompt-free sign-in, responsive menus during a stalled share, disabled and re-enabled actions and the actual Explorer target after reconnect.
 
 - [x] B21 — Hosted backup-only launch creates no mirror artifacts. Combined mode mirrors a changed file while a backup runs. Verify both through real tray handlers and independent file hashes.
   - The Windows harness checks backup-only and concurrent mirror behavior through real tray commands.
@@ -187,12 +219,12 @@ Checked cases have supporting evidence for the listed scope. For open cases, the
 
 ### Performance, documentation and restore
 
-- [x] B24 — Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering.
-  - The hosted probe recorded 600 MB and 6 GB logical payload I/O, 4.469 s sampled CPU and 9,277,440 bytes peak sampled working set. See release timings below and the earlier mirror delay in the evidence register. Site measurements remain separate.
+- [ ] B24 — Benchmark 100 MB and 1 GB representative synthetic projects, many small files and one large file. Record memory, CPU, read/write volume, wall time and mirror delay. No whole-project buffering.
+  - The hosted probe and the concurrent mirror fixture use different payloads. See [candidate measurements](#h5-hosted-verification).
+  - **Remaining** — Record simultaneous mirror latency for both benchmark sizes on the same workstation and intended shares at the configured cap. Compare with the site backup window.
 
-- [ ] B25 — Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels.
-  - The loader exercises the guide and archived template. Documentation checks covered local links, syntax and diagrams.
-  - **Remaining** — Cross-check remaining runnable examples, commands, log messages and tray labels with the release. Exclude future proposal settings.
+- [x] B25 — Parse every shipped TOML fixture with the actual loader. Render diagrams, resolve links and verify commands, log examples and documented status labels.
+  - `published_examples_load_without_contacting_example_shares`, the guide tests and the archived template exercise supported TOML through the loader. The future-policy block is deliberately excluded. The candidate checks below cover links, diagrams, labels, commands and metrics.
 
 - [x] B26 — Locate a suffixed snapshot using committed metadata alone without the local database. Verify a copied restore against an independent inventory. Reject altered bytes, missing files and unexpected entries. Record optional engineering checks separately.
   - The desktop restore fixture recovered a suffixed revision without the journal and rejected five damaged copies.
@@ -232,7 +264,7 @@ The final code review build at `3e90cd6` passed [Windows CI](https://github.com/
 
 [CI](https://github.com/wends155/syncdir/actions/runs/52024071631) · [Desktop](https://github.com/wends155/syncdir/actions/runs/52024074999) · [Package](https://github.com/wends155/syncdir/actions/runs/52024078032)
 
-These results describe the earlier baseline. Use the release checklist above for current gaps. Sol owns missing automation, Codex collects workflow evidence and Astra reviews it. The engineering owner handles M01 and M04.
+These results describe the earlier baseline. Use the candidate checklist above for current gaps. Sol owns missing automation, Codex collects workflow evidence and Astra reviews it. The engineering owner handles M01 and M04.
 
 | Case | Baseline | Existing evidence and gap |
 | --- | --- | --- |
