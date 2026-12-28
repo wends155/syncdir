@@ -84,6 +84,7 @@ retry_interval_seconds = 10
 
 The following behavior applies to the hardening branch after v0.2.0. Use the [release guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md) for the published executable.
 
+- In combined mode, a mirror pauses if it cannot confirm that its target is separate from every protected backup root. This includes disconnected shares that might refer to a folder on the same computer. Reconnect the share and verify permissions before retrying.
 - Keep the exact table names `[backup_settings]` and `[[backups]]`. The application rejects unknown backup-prefixed tables even when a valid mirror is present. Check the tray after a reload. Each rejected bulk request appears against its job.
 - The tray checks folder availability in the background. **Open Latest Backup** requires the recorded snapshot folder and matching local evidence. **Open Backup Location** checks the destination. A disabled shortcut may indicate an outstanding probe, missing folder, disconnected share, access denial, changed identity or missing receipt. An enabled shortcut confirms folder identity only. Verify the files separately.
 - After a schedule change, an unchanged check can refer to a previous generation's copy. The next slot follows Windows local time. The journal stores civil time, UTC and offset. A pending slot retains its original due time if the machine changes time zone. The scheduler resolves future unclaimed slots using the current local rules.

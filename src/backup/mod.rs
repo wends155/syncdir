@@ -287,24 +287,25 @@ fn fixed_local_drive(path: &Path) -> bool {
 }
 
 // Only tolerate an unreachable network path for a job that operates
-// entirely on fixed disks. Access denied and ambiguous aliases still fail.
+// entirely on fixed disks. Mirrors can delete files, so they must verify
+// every protected path even when the active target is a local disk.
 #[cfg(windows)]
-fn offline_sibling(path: &Path, roots: [&Path; 2], error: &std::io::Error) -> bool {
+fn offline_sibling(path: &Path, backup_roots: Option<[&Path; 2]>, error: &std::io::Error) -> bool {
     use std::path::{Component, Prefix};
     matches!(error.raw_os_error(), Some(53 | 64 | 67 | 1231 | 1232))
         && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..)))
-        && roots.into_iter().all(fixed_local_drive)
+        && backup_roots.is_some_and(|roots| roots.into_iter().all(fixed_local_drive))
 }
 
 // Resolve missing leaves from the nearest existing parent. An error opening
 // any ancestor of that parent must not be mistaken for disjoint storage.
-fn identifiable(path: &Path, roots: [&Path; 2]) -> bool {
+fn identifiable(path: &Path, backup_roots: Option<[&Path; 2]>) -> bool {
     for parent in path.ancestors().filter(|p| p.is_absolute()) {
         match parent.canonicalize() {
             Ok(_) => return snapshot::paths::ancestors(parent).is_ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             #[cfg(windows)]
-            Err(e) if offline_sibling(path, roots, &e) => return true,
+            Err(e) if offline_sibling(path, backup_roots, &e) => return true,
             Err(_) => return false,
         }
     }
@@ -317,10 +318,10 @@ pub(crate) fn mirror_isolated(
     resolver: &dyn NetworkResolver,
 ) -> bool {
     protected.is_empty()
-        || (identifiable(target, [target, target])
-            && protected.iter().all(|root| {
-                identifiable(root, [target, target]) && !overlaps(target, root, resolver)
-            }))
+        || (identifiable(target, None)
+            && protected
+                .iter()
+                .all(|root| identifiable(root, None) && !overlaps(target, root, resolver)))
 }
 
 fn validate_runtime(job: &Job) -> Result<(), String> {
@@ -330,7 +331,7 @@ fn validate_runtime(job: &Job) -> Result<(), String> {
         .iter()
         .map(PathBuf::as_path)
         .chain(roots)
-        .all(|path| identifiable(path, roots))
+        .all(|path| identifiable(path, Some(roots)))
     {
         return Err(format!("Cannot verify root isolation for {}", job.id));
     }
@@ -778,13 +779,25 @@ time = '21:00'
         let remote = Path::new(r"\\offline\projects\history");
         let unreachable = std::io::Error::from_raw_os_error(53);
         let denied = std::io::Error::from_raw_os_error(5);
-        let roots = [local.path(), local.path()];
+        let roots = Some([local.path(), local.path()]);
         assert!(offline_sibling(remote, roots, &unreachable));
+        // An unavailable export can hide a protected child of a local mirror.
+        assert!(!offline_sibling(remote, None, &unreachable));
+        let unavailable = PathBuf::from(format!(
+            r"\\{}\syncdir-{}\projects",
+            std::env::var("COMPUTERNAME").unwrap(),
+            uuid::Uuid::new_v4()
+        ));
+        assert!(!mirror_isolated(
+            local.path(),
+            &[unavailable],
+            &crate::net::MockNetworkResolver::new()
+        ));
         assert!(!offline_sibling(remote, roots, &denied));
         assert!(!offline_sibling(local.path(), roots, &unreachable));
         assert!(!offline_sibling(
             remote,
-            [local.path(), remote],
+            Some([local.path(), remote]),
             &unreachable
         ));
     }
