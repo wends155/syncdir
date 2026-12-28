@@ -79,6 +79,56 @@ struct Work {
 struct Finished {
     work: Work,
     result: Result<Outcome, String>,
+    metrics: snapshot::Metrics,
+}
+
+impl Finished {
+    fn classify_and_log(&mut self, stopping: bool, io_cancel_requested: bool) -> bool {
+        let Self {
+            work,
+            result,
+            metrics,
+        } = self;
+        let interrupted = result
+            .as_ref()
+            .is_err_and(|error| is_interrupted(error, stopping, io_cancel_requested));
+        // Classify once so the log and the journal agree. A failed
+        // reconciliation cannot clear an earlier publication fence.
+        if !interrupted
+            && let Err(error) = result
+            && !error.starts_with("uncertain:")
+            && (work.request.publication_intent.is_some()
+                || work
+                    .request
+                    .error
+                    .as_deref()
+                    .is_some_and(|previous| previous.starts_with("uncertain:")))
+        {
+            error.insert_str(0, "uncertain: ");
+        }
+        let outcome = match result {
+            Ok((_, true, _)) => "created",
+            Ok((_, false, _)) => "unchanged",
+            Err(error) if error.starts_with("uncertain:") => "recovery",
+            Err(error) if error.starts_with("blocked:") => "blocked",
+            Err(_) if interrupted => "stopping",
+            Err(_) => "failed",
+        };
+        tracing::info!(
+            job_id = %work.request.job_id,
+            operation_id = %work.request.id,
+            attempt_id = %work.attempt,
+            outcome,
+            read_bytes = metrics.read_bytes,
+            written_bytes = metrics.written_bytes,
+            scan_us = metrics.scan_us,
+            queue_depth = work.queue_depth,
+            retry_count = work.request.failures,
+            "Backup attempt metrics"
+        );
+
+        interrupted
+    }
 }
 
 enum WorkerEvent {
@@ -351,28 +401,22 @@ impl Worker {
                 tests::install_pause(pause);
                 let mut limiter = Limiter::new(limit, Instant::now());
                 while let Ok(work) = work.recv() {
-                    let (result,metrics) = snapshot::measure(||run_snapshot(
-                        &work,
-                        &state,
-                        &owner,
-                        &worker_cancelled,
-                        &mut limiter,
-                        &finished,
-                    ));
-                    let outcome=match &result {
-                        Ok((_,true,_))=>"created",
-                        Ok((_,false,_))=>"unchanged",
-                        Err(error) if error.starts_with("uncertain:")=>"recovery",
-                        Err(error) if error.starts_with("blocked:")=>"blocked",
-                        Err(_) if worker_cancelled.load(Ordering::Acquire)=>"stopping",
-                        Err(_)=>"failed",
-                    };
-                    tracing::info!(job_id=%work.request.job_id, operation_id=%work.request.id,
-                        attempt_id=%work.attempt, outcome, read_bytes=metrics.read_bytes,
-                        written_bytes=metrics.written_bytes,scan_us=metrics.scan_us,
-                        queue_depth=work.queue_depth,retry_count=work.request.failures,"Backup attempt metrics");
+                    let (result, metrics) = snapshot::measure(|| {
+                        run_snapshot(
+                            &work,
+                            &state,
+                            &owner,
+                            &worker_cancelled,
+                            &mut limiter,
+                            &finished,
+                        )
+                    });
                     if finished
-                        .send(WorkerEvent::Finished(Box::new(Finished { work, result })))
+                        .send(WorkerEvent::Finished(Box::new(Finished {
+                            work,
+                            result,
+                            metrics,
+                        })))
                         .is_err()
                     {
                         break;
@@ -683,7 +727,12 @@ impl Controller {
         Ok(())
     }
 
-    fn finish(&mut self, Finished { work, result }: Finished) -> Result<(), String> {
+    fn finish(&mut self, mut finished: Finished) -> Result<(), String> {
+        let interrupted = finished.classify_and_log(
+            self.handle.cancelled.load(Ordering::Acquire),
+            self.io_cancel_requested,
+        );
+        let Finished { work, result, .. } = finished;
         let now = wall_time();
         let job_id = &work.request.job_id;
         let operation_id = &work.request.id;
@@ -726,29 +775,10 @@ impl Controller {
                     state.next = entry.generation.next.map(|slot| slot.utc);
                 }
             }
-            Err(error)
-                if is_interrupted(
-                    &error,
-                    self.handle.cancelled.load(Ordering::Acquire),
-                    self.io_cancel_requested,
-                ) =>
-            {
+            Err(_) if interrupted => {
                 self.journal.interrupt(operation_id, &work.attempt, now)?;
             }
             Err(error) => {
-                // A failed reconciliation cannot clear the destination fence established by an uncertain rename.
-                let error = if (work.request.publication_intent.is_some()
-                    || work
-                        .request
-                        .error
-                        .as_deref()
-                        .is_some_and(|previous| previous.starts_with("uncertain:")))
-                    && !error.starts_with("uncertain:")
-                {
-                    format!("uncertain: {error}")
-                } else {
-                    error
-                };
                 let delay = if error.starts_with("uncertain:") {
                     Some(Duration::from_secs(
                         u64::from(self.retry_interval_minutes).max(1) * 60,

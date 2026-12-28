@@ -95,7 +95,7 @@ The following behavior applies to the hardening branch after v0.2.0. Use the [re
 | `read_bytes`, `written_bytes` | Payload bytes read and complete chunks written, including verification passes. Excludes metadata, protocol overhead and mirror traffic. |
 | `scan_us` | Total elapsed microseconds in inventory scans, including waits and throttling. Excludes staging copy time. |
 | `queue_depth` | Other pending active-generation requests at dispatch, including deferred requests. |
-| `retry_count`, `outcome` | Previous failures and the current worker result. Recovery or blocked outcomes require investigation. |
+| `retry_count`, `outcome` | Previous failures and the controller’s decision for this attempt. Investigate `recovery` and `blocked` outcomes. A stop request alone does not turn a failed attempt into `stopping`. |
 
 ## Restore and limitations
 

@@ -1583,3 +1583,80 @@ fn december_outage_publishes_once_on_resume_date_and_preserves_january_slot() {
         assert_eq!(counts, (1, 1));
     }
 }
+
+#[test]
+fn captured_attempt_metrics_match_controller_outcomes_without_sensitive_paths() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(file.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for (result, stopping, recovering) in [
+        (
+            Ok(("private-path".into(), true, String::new())),
+            false,
+            false,
+        ),
+        (
+            Ok(("private-path".into(), false, String::new())),
+            false,
+            false,
+        ),
+        (Err("backup cancelled".into()), true, false),
+        (Err("private-path inaccessible".into()), true, false),
+        (Err("blocked: private-path".into()), false, false),
+        (Err("private-path inaccessible".into()), false, true),
+    ] {
+        let mut attempt = super::Finished {
+            work: super::Work {
+                queue_depth: 3,
+                request: super::Pending {
+                    id: "operation".into(),
+                    job_id: "mill".into(),
+                    force: false,
+                    slot: None,
+                    retry_at: None,
+                    failures: 2,
+                    error: None,
+                    publication_intent: recovering.then_some(1),
+                },
+                job: job("mill"),
+                generation: "generation".into(),
+                attempt: "attempt".into(),
+            },
+            result,
+            metrics: super::snapshot::Metrics {
+                read_bytes: 15,
+                written_bytes: 3,
+                scan_us: 21,
+            },
+        };
+        attempt.classify_and_log(stopping, false);
+    }
+    let log = fs::read_to_string(file.path()).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 6);
+    for (line, outcome) in lines.into_iter().zip([
+        "created",
+        "unchanged",
+        "stopping",
+        "failed",
+        "blocked",
+        "recovery",
+    ]) {
+        assert!(line.contains(&format!("outcome=\"{outcome}\"")), "{line}");
+        for field in [
+            "Backup attempt metrics",
+            "read_bytes=15",
+            "written_bytes=3",
+            "scan_us=21",
+            "queue_depth=3",
+            "retry_count=2",
+        ] {
+            assert!(line.contains(field), "{line}");
+        }
+        assert!(!line.contains("private-path"));
+    }
+}
