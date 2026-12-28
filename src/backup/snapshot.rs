@@ -1113,6 +1113,9 @@ fn run(
         return Ok(done);
     }
 
+    if request.journaled_intent == Some(0) {
+        return Err("uncertain: legacy attempt has no provable publication outcome".into());
+    }
     let source = source_manifest(spec.source, cancel, throttle)?;
     let latest = catalog
         .iter()

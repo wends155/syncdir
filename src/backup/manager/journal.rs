@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const APPLICATION_ID: i32 = 0x5344424b;
 const VERSION: i32 = 2;
 const ADD_PUBLICATION_INTENT: &str = "ALTER TABLE requests ADD COLUMN publication_intent INTEGER
-     CHECK(publication_intent BETWEEN 1 AND 4294967295)";
+     CHECK(publication_intent BETWEEN 0 AND 4294967295)";
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -138,6 +138,15 @@ impl Journal {
         if version == 1 {
             let tx = connection.transaction().map_err(db)?;
             tx.execute_batch(ADD_PUBLICATION_INTENT).map_err(db)?;
+            // Zero means an older build attempted this request without
+            // recording the intent number. Only positive proof of publication
+            // permits completion. Never issue another rename for this request.
+            tx.execute_batch(
+                "UPDATE requests SET publication_intent = 0
+                 WHERE EXISTS (SELECT 1 FROM attempts WHERE operation = requests.id)
+                   AND NOT EXISTS (SELECT 1 FROM completions WHERE operation = requests.id)",
+            )
+            .map_err(db)?;
             tx.pragma_update(None, "user_version", VERSION)
                 .map_err(db)?;
             tx.commit().map_err(db)?;
@@ -387,6 +396,29 @@ impl Journal {
                 .to_str()
                 .ok_or("Invalid backup destination path encoding")?,
         );
+        let mut aliases = HashSet::from([destination.clone()]);
+        let mut bindings = self
+            .connection
+            .prepare("SELECT path, identity FROM destinations")
+            .map_err(db)?;
+        let entries = bindings
+            .query_map([], |row| {
+                Ok((
+                    destination_key(&row.get::<_, String>(0)?),
+                    row.get::<_, String>(1)?,
+                ))
+            })
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        if let Some((_, identity)) = entries.iter().find(|(key, _)| key == &destination) {
+            aliases.extend(
+                entries
+                    .iter()
+                    .filter(|(_, id)| id == identity)
+                    .map(|(key, _)| key.clone()),
+            );
+        }
         let mut statement = self
             .connection
             .prepare(
@@ -399,7 +431,7 @@ impl Journal {
         let mut completed = statement.query([job_id]).map_err(db)?;
         while let Some(row) = completed.next().map_err(db)? {
             let configured: String = row.get(1).map_err(db)?;
-            if destination_key(&configured) == destination {
+            if aliases.contains(&destination_key(&configured)) {
                 return row.get(0).map(Some).map_err(db);
             }
         }
@@ -429,7 +461,7 @@ impl Journal {
     ) -> Result<(), String> {
         let changed = self.connection.execute(
             "UPDATE requests SET publication_intent = ?3 WHERE id = ?1
-             AND (publication_intent IS NULL OR publication_intent <= ?3)
+             AND ?3 > 0 AND (publication_intent IS NULL OR publication_intent BETWEEN 1 AND ?3)
              AND EXISTS (SELECT 1 FROM attempts WHERE id = ?2 AND operation = ?1 AND finished IS NULL)",
             params![operation, attempt, intent],
         ).map_err(db)?;

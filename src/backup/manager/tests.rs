@@ -276,6 +276,7 @@ fn version_one_migrates_without_losing_requests_or_owner() {
     let generation = journal.configure(&[job("mill")], now).unwrap().remove(0);
     let operation = journal.request(&generation.id, true, now).unwrap();
     let old_attempt = journal.begin_attempt(&operation, now).unwrap();
+    let queued = journal.request(&generation.id, false, now).unwrap();
     drop(journal);
     let path = root.path().join("backup_state.db");
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -290,29 +291,38 @@ fn version_one_migrates_without_losing_requests_or_owner() {
     let pending = journal.pending().unwrap().remove(0);
     assert_eq!(pending.id, operation);
     assert!(pending.force);
-    assert_eq!(pending.publication_intent, None);
+    assert_eq!(pending.publication_intent, Some(0));
+    let untouched = journal.pending().unwrap().remove(1);
+    assert_eq!(untouched.id, queued);
+    assert_eq!(untouched.publication_intent, None);
     assert!(
         journal
             .mark_publication_intent(&operation, &old_attempt, 1)
             .is_err()
     );
-    let attempt = journal.begin_attempt(&operation, now).unwrap();
+    let legacy_attempt = journal.begin_attempt(&operation, now).unwrap();
     assert!(
         journal
-            .mark_publication_intent(&operation, &attempt, 0)
+            .mark_publication_intent(&operation, &legacy_attempt, 1)
+            .is_err()
+    );
+    let attempt = journal.begin_attempt(&queued, now).unwrap();
+    assert!(
+        journal
+            .mark_publication_intent(&queued, &attempt, 0)
             .is_err()
     );
     journal
-        .mark_publication_intent(&operation, &attempt, 2)
+        .mark_publication_intent(&queued, &attempt, 2)
         .unwrap();
     assert!(
         journal
-            .mark_publication_intent(&operation, &attempt, 1)
+            .mark_publication_intent(&queued, &attempt, 1)
             .is_err()
     );
     drop(journal);
     let journal = Journal::open(root.path()).unwrap();
-    assert_eq!(journal.pending().unwrap()[0].publication_intent, Some(2));
+    assert_eq!(journal.pending().unwrap()[1].publication_intent, Some(2));
     let db = rusqlite::Connection::open(path).unwrap();
     let version: i32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -872,10 +882,14 @@ fn journal_and_publication_crash_matrix() {
         "committed",
         "complete",
     ];
-    for (boundary, lost_receipts) in boundaries
+    for (boundary, lost_receipts, legacy) in boundaries
         .into_iter()
-        .map(|boundary| (boundary, false))
-        .chain([("rename", true)])
+        .map(|boundary| (boundary, false, false))
+        .chain([
+            ("rename", true, false),
+            ("rename", true, true),
+            ("rename", false, true),
+        ])
     {
         let root = tempfile::tempdir().unwrap();
         let spec = project(root.path());
@@ -892,9 +906,17 @@ fn journal_and_publication_crash_matrix() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(71), "{boundary}");
+        if legacy {
+            rusqlite::Connection::open(state.join("backup_state.db"))
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE requests DROP COLUMN publication_intent; PRAGMA user_version = 1",
+                )
+                .unwrap();
+        }
         let operation = if lost_receipts {
             let request = Journal::open(&state).unwrap().pending().unwrap().remove(0);
-            assert_eq!(request.publication_intent, Some(1));
+            assert_eq!(request.publication_intent, Some(if legacy { 0 } else { 1 }));
             let operation = request.id;
             fs::remove_dir_all(state.join("backup-intents/crash").join(&operation)).unwrap();
             fs::remove_dir_all(
@@ -987,4 +1009,46 @@ fn journal_and_publication_crash_matrix() {
             );
         }
     }
+}
+
+#[test]
+fn previous_publication_follows_bound_storage_across_path_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(root.path()).unwrap();
+    let now = Utc::now();
+    let original = job("mill");
+    let generation = journal
+        .configure(std::slice::from_ref(&original), now)
+        .unwrap()
+        .remove(0);
+    let operation = journal.request(&generation.id, true, now).unwrap();
+    let attempt = journal.begin_attempt(&operation, now).unwrap();
+    journal
+        .bind_destination(&original.destination_dir, "storage-id")
+        .unwrap();
+    journal
+        .complete(
+            &operation,
+            &attempt,
+            now,
+            &(
+                original.destination_dir.join("published"),
+                true,
+                String::new(),
+            ),
+            None,
+        )
+        .unwrap();
+    let alias = Path::new("other-spelling");
+    journal.bind_destination(alias, "storage-id").unwrap();
+    assert_eq!(
+        journal.previous_publication("mill", alias).unwrap(),
+        Some(operation)
+    );
+    let different = Path::new("different-storage");
+    journal.bind_destination(different, "different-id").unwrap();
+    assert_eq!(
+        journal.previous_publication("mill", different).unwrap(),
+        None
+    );
 }

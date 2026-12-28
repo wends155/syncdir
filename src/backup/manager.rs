@@ -58,7 +58,6 @@ struct Work {
     job: Job,
     generation: String,
     attempt: String,
-    previous_publication: Option<String>,
 }
 
 struct Finished {
@@ -69,8 +68,9 @@ struct Finished {
 enum WorkerEvent {
     BindDestination {
         path: PathBuf,
+        job: String,
         identity: String,
-        reply: SyncSender<Result<(), String>>,
+        reply: SyncSender<Result<Option<String>, String>>,
     },
     MarkPublicationIntent {
         operation: String,
@@ -373,11 +373,13 @@ impl Controller {
                 Ok(WorkerEvent::Finished(finished)) => self.finish(*finished)?,
                 Ok(WorkerEvent::BindDestination {
                     path,
+                    job,
                     identity,
                     reply,
                 }) => {
                     let result = check_cancelled(&self.handle.cancelled)
-                        .and_then(|()| self.journal.bind_destination(&path, &identity));
+                        .and_then(|()| self.journal.bind_destination(&path, &identity))
+                        .and_then(|()| self.journal.previous_publication(&job, &path));
                     let _ = reply.send(result);
                 }
                 Ok(WorkerEvent::MarkPublicationIntent {
@@ -544,9 +546,11 @@ impl Controller {
                         .retry_deadlines
                         .get(&request.id)
                         .is_none_or(|deadline| *deadline <= monotonic_now)
-                    && !pending
+                    // Migrated requests can only reconcile existing data.
+                    // Let each inspect its evidence even with several pending.
+                    && (request.publication_intent == Some(0) || !pending
                         .iter()
-                        .any(|other| request.id != other.id && self.root_waiting(other, entry))
+                        .any(|other| request.id != other.id && self.root_waiting(other, entry)))
             })
             .min_by_key(|(index, request)| {
                 (request.job_id <= self.last_job, &request.job_id, *index)
@@ -584,9 +588,6 @@ impl Controller {
             .jobs
             .get(&request.job_id)
             .ok_or_else(|| "Backup job disappeared".to_owned())?;
-        let previous_publication = self
-            .journal
-            .previous_publication(&request.job_id, &entry.job.destination_dir)?;
         let attempt = self.journal.begin_attempt(&request.id, now)?;
         let job_id = request.job_id.clone();
         self.worker.send(Work {
@@ -594,7 +595,6 @@ impl Controller {
             job: entry.job.clone(),
             generation: entry.generation.id.clone(),
             attempt,
-            previous_publication,
         })?;
         self.last_job.clone_from(&job_id);
         if let Ok(mut status) = self.handle.status.write()
@@ -715,11 +715,12 @@ fn run_snapshot(
     events
         .send(WorkerEvent::BindDestination {
             path: work.job.destination_dir.clone(),
+            job: work.request.job_id.clone(),
             identity: destination_id.clone(),
             reply,
         })
         .map_err(|_| "Backup controller is stopped".to_owned())?;
-    bound
+    let previous_publication = bound
         .recv()
         .map_err(|_| "Backup controller is stopped".to_owned())??;
     check_cancelled(cancelled)?;
@@ -758,7 +759,7 @@ fn run_snapshot(
     snapshot::execute(
         &work.job,
         state,
-        work.previous_publication.as_deref(),
+        previous_publication.as_deref(),
         work.request.publication_intent,
         &mark_intent,
         owner,

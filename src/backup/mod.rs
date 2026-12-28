@@ -160,6 +160,9 @@ fn aliases(path: &Path, resolver: &dyn NetworkResolver) -> Vec<PathBuf> {
     let mut result = vec![path.to_owned(), resolver.try_resolve_unc_path(path)];
     #[cfg(windows)]
     if let Some(backing) = local_share_path(&result[1]) {
+        if let Ok(canonical) = backing.canonicalize() {
+            result.push(canonical);
+        }
         result.push(backing);
     }
     for ancestor in path.ancestors() {
