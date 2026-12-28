@@ -507,6 +507,19 @@ impl ApplicationConfig {
             .map(|value| decode("backups", value))
             .transpose()?
             .unwrap_or_default();
+        // The legacy mirror intentionally ignores other applications' settings.
+        // A misspelled backup table, however, could silently park all schedules.
+        if table.iter().any(|(key, value)| {
+            key.to_ascii_lowercase().starts_with("backup")
+                && (value.is_table()
+                    || value
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(toml::Value::is_table)))
+        }) {
+            return Err(SyncError::config(
+                "Unknown backup table. Use [[backups]] or [backup_settings]",
+            ));
+        }
         let sync: Option<Config> = if table.is_empty() {
             None
         } else {

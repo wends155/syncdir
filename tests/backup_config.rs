@@ -124,3 +124,18 @@ fn mirror_cannot_write_or_read_application_metadata_in_combined_mode() {
         }
     }
 }
+
+#[test]
+fn misspelled_backup_tables_cannot_turn_combined_settings_into_a_plain_mirror() {
+    assert!(load(&format!("{MIRROR}\n[legacy_plugin]\nmode = 'normal'")).is_ok());
+    assert!(load(&format!("{MIRROR}\nbackup_note = 'readme'")).is_ok());
+    for typo in [
+        JOB.replace("backups", "backup"),
+        "[backup_setings]\nbandwidth_limit_mbps = 10".into(),
+        "[Backups]\nname = 'private-value'".into(),
+    ] {
+        let error = load(&format!("{MIRROR}\n{typo}")).unwrap_err().to_string();
+        assert!(error.contains("backups"), "{error}");
+        assert!(!error.contains("private-value"));
+    }
+}
