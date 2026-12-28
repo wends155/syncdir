@@ -1118,8 +1118,7 @@ pub(crate) fn preprocess_config_toml(content: &str) -> String {
             }
             if let Some((key, rhs)) = line.split_once('=') {
                 value.path = legacy_path_key(table, key.trim(), rhs.trim_start());
-                value.quoted_mirror_key =
-                    matches!(table, ConfigTable::Root) && key.trim_start().starts_with(['"', '\'']);
+                value.quoted_path_key = key.trim_start().starts_with(['"', '\'']);
                 if value.path != LegacyPath::None {
                     output.push_str(key);
                     output.push('=');
@@ -1177,7 +1176,7 @@ fn legacy_path_key(table: ConfigTable, key: &str, rhs: &str) -> LegacyPath {
 #[derive(Default)]
 struct TomlValueContext {
     path: LegacyPath,
-    quoted_mirror_key: bool,
+    quoted_path_key: bool,
     depth: usize,
     multiline_quote: Option<char>,
 }
@@ -1218,7 +1217,7 @@ impl TomlValueContext {
                             && let Some(end) = text[3..].find(r#"""""#)
                         {
                             output.push_str(&text[..2]);
-                            copy_legacy_path(&text[2..end + 4], output, self.quoted_mirror_key);
+                            copy_legacy_path(&text[2..end + 4], output, self.quoted_path_key);
                             output.push_str(&text[end + 4..end + 6]);
                             text = &text[end + 6..];
                             continue;
@@ -1235,7 +1234,7 @@ impl TomlValueContext {
                         // Windows paths cannot contain a quote. Even after a backslash
                         // a quote ends the string, preserving legacy trailing separators.
                         let end = text[1..].find('"').map_or(text.len(), |end| end + 2);
-                        copy_legacy_path(&text[..end], output, self.quoted_mirror_key);
+                        copy_legacy_path(&text[..end], output, self.quoted_path_key);
                         text = &text[end..];
                     } else {
                         let end = toml_string_end(&text[1..], token, false)
@@ -1275,10 +1274,10 @@ fn toml_string_end(text: &str, quote: char, multiline: bool) -> Option<usize> {
     None
 }
 
-fn copy_legacy_path(text: &str, output: &mut String, quoted_mirror_key: bool) {
-    // Older releases passed quoted mirror keys directly to TOML. Preserve
+fn copy_legacy_path(text: &str, output: &mut String, quoted_path_key: bool) {
+    // Older releases passed quoted path keys directly to TOML. Preserve
     // valid escaped destinations, while still accepting raw Windows paths.
-    if quoted_mirror_key
+    if quoted_path_key
         && text.contains('\\')
         && let Ok(table) = toml::from_str::<toml::Table>(&format!("path = {text}"))
         && let Some(path) = table["path"].as_str()
@@ -1886,14 +1885,20 @@ dest_dirs = ["""D:\Backups\u0041""", """\\nas\site\temp"""]
     }
 
     #[test]
-    fn quoted_mirror_keys_keep_valid_unicode_escapes() {
+    fn quoted_path_keys_keep_valid_unicode_escapes() {
         let input = r#""dest_dir" = "D:/Backups\u0041"
 'dest_dirs' = ["C:/Archive\U00000042", "\\nas\share\folder"]
+[[backups]]
+"source_dir" = "C:/Projects\u0041"
+'destination_dir' = "E:/Projects\u0042"
 "#;
         let values: toml::Table = toml::from_str(&preprocess_config_toml(input)).unwrap();
         assert_eq!(values["dest_dir"].as_str(), Some("D:/BackupsA"));
         assert_eq!(values["dest_dirs"][0].as_str(), Some("C:/ArchiveB"));
         assert_eq!(values["dest_dirs"][1].as_str(), Some(r"\\nas\share\folder"));
+        let backup = &values["backups"][0];
+        assert_eq!(backup["source_dir"].as_str(), Some("C:/ProjectsA"));
+        assert_eq!(backup["destination_dir"].as_str(), Some("E:/ProjectsB"));
     }
 
     #[test]
