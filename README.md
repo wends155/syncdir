@@ -4,11 +4,11 @@
 
 ## Scheduled backups in v0.2.0
 
-Choose **backup only**, **real-time sync only** or **both** in the same `%APPDATA%\syncdir\config.toml`. Append backup tables after the existing root settings. [Set up a project backup](docs/backups.md) for complete, dated folders with BLAKE3 verification. If you downloaded the ZIP, open the [online backup guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md).
+Choose **backup only**, **real-time sync only** or **both** in the same `%APPDATA%\syncdir\config.toml`. Append backup tables after the existing root settings. [Set up a project backup](docs/backups.md) for complete, dated folders with BLAKE3 verification. If you downloaded the ZIP, open the [online backup guide](https://github.com/wends155/syncdir/blob/main/docs/backups.md).
 
 For ABB and GE, use a folder containing completed vendor backups or exports by default. Working-folder snapshots are optional. Test with disposable files and verify recovery to a clean folder. Backups skip unchanged content by default. Budget space for each full revision. There is no automatic ZIP compression or backup deletion.
 
-For builds from the hardening branch, see [tray availability and run metrics](docs/backups.md#checking-a-run-in-a-hardening-build). The v0.2.0 release ZIP predates these changes.
+Choose the **hardened** Windows x64 download for improved mirror isolation, [tray availability checks and run metrics](https://github.com/wends155/syncdir/blob/main/docs/backups.md#checking-a-run-in-a-hardening-build). Both downloads report v0.2.0. Verify the filename and checksum before installing.
 
 ## Overview
 
@@ -26,10 +26,10 @@ For real-time mirrors, syncdir chooses a write strategy by file size.
 2. In PowerShell, run the following from that folder. Adjust the version for a different release.
 
 ```powershell
-$zip = 'syncdir-v0.2.0-x86_64-windows.zip'
+$zip = 'syncdir-v0.2.0-hardened-x86_64-windows.zip'
 $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
-Expand-Archive $zip -DestinationPath .\syncdir-0.2.0
+Expand-Archive $zip -DestinationPath .\syncdir-0.2.0-hardened
 ```
 
 3. Exit any running instance. Start `syncdir.exe` from the extracted folder under the account that can access all shares. When upgrading, review your existing configuration first. Syncing can overwrite target edits.

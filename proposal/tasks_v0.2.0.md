@@ -4,7 +4,7 @@
 
 ## Current status
 
-The published v0.2.0 remains unchanged. The [hardening candidate](#h5-hosted-verification) has evidence for **21 of 26** cases. B06 and B11 need physical storage tests, B16 and B20 need a real user session, and B24 needs comparable performance measurements. The hosted checks cover only part of those five cases.
+The hardened Windows x64 download supplements the original v0.2.0 ZIP. The [hardening candidate](#h5-hosted-verification) has evidence for **21 of 26** cases. B06 and B11 need physical storage tests, B16 and B20 need a real user session, and B24 needs comparable performance measurements. The hosted checks cover only part of those five cases.
 
 - **Engineering** — Review the unchecked [B cases](#candidate-checklist). Each lists what the existing tests exercise and what still needs proof.
 - **Site owner** — Complete M01 and M04 and measure transfer times on the intended shares. Record each result in the [site acceptance record](../docs/backup-acceptance.md).
@@ -241,6 +241,10 @@ Checked cases have supporting evidence for the listed scope. Open cases identify
 - [ ] M03 — Optional engineering validation of a recovered GE PAC Machine Edition backup using the existing site procedure.
 
 ## Release evidence
+
+The original release evidence below applies to the first ZIP. The hardened build uses the same code as [3ddd6d2](https://github.com/wends155/syncdir/commit/3ddd6d269cbf852d05e83a9d2052628f7e215b79). Its [Windows CI retry](https://github.com/wends155/syncdir/actions/runs/52630399780) passed 389 standard tests plus SMB and storage checks. Local storage took 7.072 s for 100 MB and 13.242 s for 1 GB. The [desktop](https://github.com/wends155/syncdir/actions/runs/52630406199) and [package](https://github.com/wends155/syncdir/actions/runs/52630411726) retries also passed. Use the release page for the final hardened ZIP checksum and source revision.
+
+### Original Windows x64 build
 
 [Published v0.2.0](https://github.com/wends155/syncdir/releases/tag/v0.2.0) · [a69b351510b88d28fb3f4e9fde84a06375502a46](https://github.com/wends155/syncdir/commit/a69b351510b88d28fb3f4e9fde84a06375502a46) · [Remaining deployment checks](next_steps_v0.2.0.md#remaining-deployment-checks)
 

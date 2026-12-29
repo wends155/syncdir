@@ -5,9 +5,13 @@ All notable changes to the `syncdir` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [v0.2.0] - 2026-12-28
 
-### Fixed
+### Hardened Windows x64 build - 2026-12-29
+
+The additional `syncdir-v0.2.0-hardened-x86_64-windows.zip` includes the changes below. The original ZIP, checksum and source tag remain available.
+
+#### Fixed
 
 - Pause combined mirrors when protected shares cannot be verified. Preserve Unicode escapes in quoted legacy mirror keys.
 - Join workers on partial startup failure and check combined mirror targets after drive remapping.
@@ -15,21 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve legacy Windows path separators, reject misspelled backup tables and report invalid fields without echoing supplied settings.
 - Preserve the last snapshot date across schedule edits and matching storage aliases. Prioritize unresolved publication warnings.
 
-### Added
+#### Added
 
 - Background folder availability checks, per-job rejection feedback and [backup attempt metrics](docs/backups.md#checking-a-run-in-a-hardening-build).
 
-## [v0.2.0] - 2026-12-28
+### Original release - 2026-12-28
 
-### Added
+#### Added
 - Independent scheduled project snapshots with daily, weekly and monthly local schedules, catch-up, per-job manual actions and a forced copy option. Backup-only and combined configurations use the same TOML file.
 - Separate local request journal, shared destination ownership records, verified full copies, content-based duplicate detection and configurable directory names and bandwidth limits.
 - Windows regression scenarios for backup-only operation, combined sync, interruption, reload, isolated SMB shares and downgrade. See the [operator guide](docs/backups.md) for storage and restore limits.
 
-### Fixed
+#### Fixed
 - Backup recovery now checks for missing publication history and lost destination locks. A damaged local journal or ambiguous workstation identity stops backup work for review.
 
-### Upgrade and deployment
+#### Upgrade and deployment
 - Existing mirror configurations work unchanged. Backup preview users should finish pending jobs and save their local state before the one-way journal upgrade to v2.
 - Use completed ABB and GE exports and follow the vendor recovery procedure. File verification cannot establish project consistency or export freshness.
 - Unchanged snapshots are skipped by default. Automatic ZIP archival and backup pruning are deferred. Check available space and throughput on the intended storage.

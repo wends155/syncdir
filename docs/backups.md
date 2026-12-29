@@ -82,7 +82,7 @@ retry_interval_seconds = 10
 
 ## Checking a run in a hardening build
 
-The following behavior applies to the hardening branch after v0.2.0. Use the [release guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md) for the published executable.
+The following behavior applies to the hardened Windows x64 download on the [v0.2.0 release page](https://github.com/wends155/syncdir/releases/tag/v0.2.0). The [original guide](https://github.com/wends155/syncdir/blob/v0.2.0/docs/backups.md) covers the first build.
 
 - In combined mode, a mirror pauses if it cannot confirm that its target is separate from every protected backup root. This includes disconnected shares that might refer to a folder on the same computer. Reconnect the share and verify permissions before retrying.
 - Keep the exact table names `[backup_settings]` and `[[backups]]`. The application rejects unknown backup-prefixed tables even when a valid mirror is present. Check the tray after a reload. Each rejected bulk request appears against its job.
