@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Successful Windows package run ID for the draft tag
+        description: Verified v0.2.0 hardened Windows package run
         required: true
         type: string
 
@@ -13,25 +13,31 @@ permissions:
 
 jobs:
   stage:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/release/stage-v0.2.0-hardened' && inputs.run_id == '52635108951'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      RUN_ID: ${{ inputs.run_id }}
     steps:
-      - name: Verify package provenance and upload to draft
+      - name: Verify hardened build and add two distinct assets to v0.2.0
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
-          jq -e '.path == ".github/workflows/package.yml" and .event == "push" and .conclusion == "success"' <<< "$run"
-          tag=$(jq -r .head_branch <<< "$run")
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ $(gh api "repos/$GH_REPO/commits/$tag" --jq .sha) == $(jq -r .head_sha <<< "$run") ]]
-          [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]
-          gh run download "$RUN_ID" -n windows-x64
-          zip="syncdir-$tag-x86_64-windows.zip"
+          sha=3c74dbfb82062ad4745e5b18bd17d9e13a2d4315
+          for id in 52635108951 52635111571 52635111554; do
+            run=$(gh api "repos/$GH_REPO/actions/runs/$id")
+            jq -e --arg sha "$sha" '.head_sha == $sha and .head_branch == "main" and .conclusion == "success"' <<< "$run"
+            if [[ "$id" == 52635108951 ]]; then
+              jq -e '.path == ".github/workflows/package.yml" and .event == "workflow_dispatch"' <<< "$run"
+            fi
+          done
+          [[ $(gh api "repos/$GH_REPO/commits/v0.2.0" --jq .sha) == a69b351510b88d28fb3f4e9fde84a06375502a46 ]]
+          [[ $(gh api "repos/$GH_REPO/releases/tags/v0.2.0" --jq .id) == 500311369 ]]
+          gh run download 52635108951 -n windows-x64
+          zip=syncdir-v0.2.0-x86_64-windows.zip
           [[ $(sha256sum "$zip") == $(cat "$zip.sha256") ]]
-          gh release upload "$tag" "$zip" "$zip.sha256"
+          [[ $(sha256sum "$zip" | cut -d' ' -f1) == 2e0eeb8700f3b8bcea3ed159d9b1c77cc96865af280ed5860c5af3cd9c693313 ]]
+          target=syncdir-v0.2.0-hardened-x86_64-windows.zip
+          mv "$zip" "$target"
+          sha256sum "$target" > "$target.sha256"
+          gh release upload v0.2.0 "$target" "$target.sha256"
